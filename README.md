@@ -97,10 +97,10 @@ Mandatory:
   <reads>              Raw WGS short reads or long reads (.gz is accepted)
 
 Optional:
-  -k, --kmer-size      Specify k-mer size (1-63)                      [default: ${KMER_SIZE}]
-  --min-count          Minimum k-mer count (KMC -ci)                  [default: ${MIN_COUNT}]
+  -k, --kmer-size      Specify k-mer size (1-63)                      [default: 21]
+  --min-count          Minimum k-mer count (KMC -ci)                  [default: 3]
   --trigger-seq        Specify a trigger sequence (i.e. AG)           [default: off]
-  -t, --threads        Specify CPU threads for this task              [default: ${THREADS}]
+  -t, --threads        Specify CPU threads for this task              [default: 4]
   -o, --outdir         Specify output directory name                  [default: current dir]
   --tmpdir             Specify parent directory for the temp files    [default: current dir]
   --kmc-bin            Specify path containing KMC binaries           [default: PATH]
@@ -129,16 +129,16 @@ Mandatory:
 Optional:
   --prefix             The prefix used on generated files              [default: output]
   -o, --outdir         Specify output directory name                   [default: current dir]
-  --mem                Specify max MEM for this task (e.g. 8G)         [default: ${MEM}]
-  -t, --threads        Specify CPU threads for this task               [default: ${THREADS}]
-  --neutral-max        Maximum neutral k-mers to retain, 0=keep all    [default: ${NEUTRAL_MAX}]
+  --mem                Specify max MEM for this task (e.g. 8G)         [default: 8G]
+  -t, --threads        Specify CPU threads for this task               [default: 8]
+  --neutral-max        Maximum neutral k-mers to retain, 0=keep all    [default: 100000]
   --tmpdir             Parent directory for the temporary work folder  [default: current dir]
-  --min-count          Minimum k-mer count to retain                   [default: ${MIN_COUNT}]
-  --max-count          Maximum pooled k-mer count within one sex       [default: ${MAX_COUNT}]
-  --fold-threshold     Specify fold-change cutoff for MBK/FBK          [default: ${FOLD_THRESHOLD}]
-  --seed               Specify random seed for neutral k-mer sampling  [default: ${SEED}]
+  --min-count          Minimum k-mer count to retain                   [default: 10]
+  --max-count          Maximum pooled k-mer count within one sex       [default: 1000]
+  --fold-threshold     Specify fold-change cutoff for MBK/FBK          [default: 5]
+  --seed               Specify random seed for neutral k-mer sampling  [default: 42]
   --no-plot            Do not generate any visualization
-  --plot-format        Specify plot format: svg, png, or pdf           [default: ${PLOT_FORMAT}]
+  --plot-format        Specify plot format: svg, png, or pdf           [default: png]
   -h, --help           Show this help message and exit
 
 Categories:
@@ -183,9 +183,9 @@ Mandatory:
   --prefix             The prefix used on generated files
 
 Optional:
-  --hit                Specify minimum k-mer hits per reads            [default: ${MIN_HIT}]
-  -k, --kmer-size      Specify k-mer sized based on sex specific kmer  [default: ${KMER_SIZE}]
-  -t, --threads        Specify CPU threads for this task               [default: ${THREADS}]
+  --hit                Specify minimum k-mer hits per reads            [default: 3]
+  -k, --kmer-size      Specify k-mer sized based on sex specific kmer  [default: 21]
+  -t, --threads        Specify CPU threads for this task               [default: 8]
   -o, --outdir         Specify output directory name                   [default: current dir]
   --tmpdir             Specify parent directory for the temp files     [default: current dir]
   --bbduk-bin          Specify path containing bbduk.sh                [default: PATH]
@@ -218,13 +218,13 @@ Mandatory:
   --prefix             The prefix used on generated files
 
 Optional:
-  -k, --kmer-size      Specify k-mer size (1-63)                       [default: ${KMER_SIZE}]
-  -w, --window         Specify window size in bp                       [default: ${WINDOW}]
-  -s, --step           Specify sliding step size in bp                 [default: ${STEP}]
+  -k, --kmer-size      Specify k-mer size (1-63)                       [default: 21]
+  -w, --window         Specify window size in bp                       [default: 10000]
+  -s, --step           Specify sliding step size in bp                 [default: 2500]
   -r, --reads          Input extracted raw reads from SEXmer reads (comma-separated)
                        Examples: -r reads.fq.gz OR -r reads_1.fq.gz,reads_2.fq.gz
-  --seq-type           Specify reads type: short or long               [default: ${SEQ_TYPE}]
-  -t, --threads        Specify CPU threads for this task               [default: ${THREADS}]
+  --seq-type           Specify reads type: short or long               [default: short]
+  -t, --threads        Specify CPU threads for this task               [default: 8]
   -o, --outdir         Specify output directory name                   [default: current dir]
   --tmpdir             Specify parent directory for the temp files     [default: current dir]
   -h, --help           Show this help message and exit
@@ -276,8 +276,8 @@ SIC mode:
 Optional:
   -s, --sample          Specify each sample names, separated by commas.
                         [default: derived from dump filename by removing .dump.gz/.dump]
-  -k, --kmer-size       Specify k-mer size used for marker parsing     [default: ${KMER_SIZE}]
-  -t, --threads         Specify CPU threads for this task              [default: ${THREADS}]
+  -k, --kmer-size       Specify k-mer size used for marker parsing     [default: 21]
+  -t, --threads         Specify CPU threads for this task              [default: 8]
   -o, --outdir          Specify output directory name                  [default: current dir]
   --tmpdir              Specify parent directory for the temp files    [default: current dir]
   -h, --help            Show this help message and exit
