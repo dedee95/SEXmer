@@ -18,7 +18,7 @@ NEUTRAL_MAX=100000
 TMPDIR_BASE="$(pwd)"
 SEED=42
 PLOT_ENABLED=1
-PLOT_FORMAT="png"
+PLOT_FORMAT="svg"
 
 # log helpers
 info()    { echo "[Info] $*"    >&2; }
@@ -110,6 +110,9 @@ done
 [[ "$SEED" =~ ^[0-9]+$ ]] || {
     error "--seed must be a non-negative integer."; exit 1; }
 
+[[ "$NEUTRAL_MAX" =~ ^[0-9]+$ ]] || {
+    error "--neutral-max must be a non-negative integer."; exit 1; }
+
 case "$PLOT_FORMAT" in
     svg|png|pdf) ;;
     *) error "--plot-format must be one of: svg, png, pdf."; exit 1 ;;
@@ -186,6 +189,33 @@ COLORS = {
 }
 
 CATEGORY_ORDER = ['FSK', 'MSK', 'FBK', 'MBK', 'neutral']
+MM_TO_IN = 1.0 / 25.4
+SEXPLOT_W_IN = 105.0 * MM_TO_IN
+SEXPLOT_H_IN = 50.0 * MM_TO_IN
+ABUNDANCE_W_IN = 110.0 * MM_TO_IN
+ABUNDANCE_H_IN = 56.0 * MM_TO_IN
+RASTER_DPI = 400
+TEXT_COLOR = '#27343C'
+
+plt.rcParams.update({
+    'font.family': 'sans-serif',
+    'font.sans-serif': ['Arial', 'Helvetica', 'Liberation Sans', 'DejaVu Sans'],
+    'font.size': 6.2,
+    'text.color': TEXT_COLOR,
+    'axes.labelcolor': TEXT_COLOR,
+    'axes.edgecolor': '#000000',
+    'axes.linewidth': 0.60,
+    'xtick.color': '#000000',
+    'ytick.color': '#000000',
+    'xtick.major.size': 2.4,
+    'ytick.major.size': 2.4,
+    'xtick.major.width': 0.60,
+    'ytick.major.width': 0.60,
+    'xtick.direction': 'out',
+    'ytick.direction': 'out',
+    'svg.fonttype': 'none',
+    'pdf.fonttype': 42,
+})
 
 def info(msg):   print(f"[Info] {msg}",    file=sys.stderr)
 def output(msg): print(f"[Output] {msg}",  file=sys.stderr)
@@ -211,16 +241,54 @@ Optional:
 
 def fmt_num(n):
     if n >= 1_000_000:
-        return f"{n/1_000_000:.2f}M"
+        val = n / 1_000_000
+        return f"{val:.0f}M" if abs(val - round(val)) < 1e-6 else f"{val:.2f}M"
     if n >= 1_000:
-        return f"{n/1_000:.1f}K"
-    return str(int(n))
+        val = n / 1_000
+        return f"{val:.0f}K" if abs(val - round(val)) < 1e-6 else f"{val:.1f}K"
+    return str(int(round(n)))
 
-def clean_axes(ax):
+def nice_upper(max_val):
+    if not np.isfinite(max_val) or max_val <= 0:
+        return 10.0
+    exp = np.floor(np.log10(max_val))
+    frac = max_val / (10.0 ** exp)
+    for nf in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
+        if frac <= nf:
+            return float(nf * (10.0 ** exp))
+    return float(10.0 * (10.0 ** exp))
+
+def nice_ticks(upper, nbins=5):
+    if upper <= 0:
+        return [0.0, 1.0]
+    raw_step = upper / nbins
+    exp = np.floor(np.log10(raw_step))
+    frac = raw_step / (10.0 ** exp)
+    step = 10.0 * (10.0 ** exp)
+    for nf in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if frac <= nf:
+            step = nf * (10.0 ** exp)
+            break
+    ticks = list(np.arange(0.0, upper, step))
+    if not ticks or ticks[0] != 0.0:
+        ticks.insert(0, 0.0)
+    if len(ticks) > 1 and (upper - ticks[-1]) < 0.35 * step:
+        ticks[-1] = upper
+    elif ticks[-1] < upper - 1e-9:
+        ticks.append(upper)
+    return ticks
+
+def clean_axes(ax, outward=0.0):
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.spines['left'].set_linewidth(1.5)
-    ax.spines['bottom'].set_linewidth(1.5)
+    ax.spines['left'].set_linewidth(0.60)
+    ax.spines['bottom'].set_linewidth(0.60)
+    ax.spines['left'].set_color('#000000')
+    ax.spines['bottom'].set_color('#000000')
+    if outward > 0:
+        ax.spines['left'].set_position(('outward', outward))
+        ax.spines['bottom'].set_position(('outward', outward))
+    ax.grid(False)
 
 def load_data(path):
     info("Reading input data...")
@@ -244,11 +312,11 @@ def load_data(path):
 # scatter_panel
 def scatter_panel(ax, mc, fc, cats):
     STYLE = {
-        'MSK':     dict(s=35, alpha=0.80, zorder=5),
-        'FSK':     dict(s=35, alpha=0.80, zorder=5),
-        'MBK':     dict(s=35, alpha=0.80, zorder=4),
-        'FBK':     dict(s=35, alpha=0.80, zorder=4),
-        'neutral': dict(s=35, alpha=0.35, zorder=3),
+        'MSK':     dict(s=4.5, alpha=0.85, zorder=5),
+        'FSK':     dict(s=4.5, alpha=0.85, zorder=5),
+        'MBK':     dict(s=3.5, alpha=0.80, zorder=4),
+        'FBK':     dict(s=3.5, alpha=0.80, zorder=4),
+        'neutral': dict(s=2.5, alpha=0.35, zorder=3),
     }
 
     for cat in CATEGORY_ORDER:
@@ -257,21 +325,26 @@ def scatter_panel(ax, mc, fc, cats):
             continue
         label = cat if cat != 'neutral' else None
         ax.scatter(mc[mask], fc[mask], c=COLORS[cat], edgecolors='none',
-                   label=label, **STYLE[cat])
+                   linewidths=0, label=label, rasterized=True, **STYLE[cat])
 
-    ax.set_xlabel('k-mer counts in males',   fontsize=13)
-    ax.set_ylabel('k-mer counts in females', fontsize=13)
+    xmax = nice_upper(float(np.nanmax(mc)) if len(mc) else 10.0)
+    ymax = nice_upper(float(np.nanmax(fc)) if len(fc) else 10.0)
+    pad_x = 0.04 * xmax
+    pad_y = 0.04 * ymax
 
-    xmax  = float(np.nanmax(mc)) if len(mc) else 10
-    ymax  = float(np.nanmax(fc)) if len(fc) else 10
-    pad_x = xmax * 0.03
-    pad_y = ymax * 0.03
-    ax.set_xlim(-pad_x, xmax * 1.05)
-    ax.set_ylim(-pad_y, ymax * 1.05)
-    ax.set_aspect('equal')
+    ax.set_xlim(-pad_x, xmax + pad_x)
+    ax.set_ylim(-pad_y, ymax + pad_y)
+    ax.set_xticks(nice_ticks(xmax, nbins=5))
+    ax.set_yticks(nice_ticks(ymax, nbins=5))
+    ax.set_box_aspect(1)
 
-    ax.grid(True, alpha=0.2, linestyle='--', linewidth=0.5)
-    ax.set_axisbelow(True)
+    ax.set_xlabel('k-mer counts in males',   fontsize=6.0, labelpad=3.0, color=TEXT_COLOR)
+    ax.set_ylabel('k-mer counts in females', fontsize=6.0, labelpad=3.0, color=TEXT_COLOR)
+
+    clean_axes(ax, outward=0.0)
+    ax.spines['bottom'].set_bounds(0.0, xmax)
+    ax.spines['left'].set_bounds(0.0, ymax)
+    ax.tick_params(axis='both', labelsize=5.8, pad=2.0, labelcolor=TEXT_COLOR)
 
     handles, labels = ax.get_legend_handles_labels()
     if handles:
@@ -279,33 +352,53 @@ def scatter_panel(ax, mc, fc, cats):
         pairs = [(h, l) for cat in order for h, l in zip(handles, labels) if l == cat]
         if pairs:
             oh, ol = zip(*pairs)
-            ax.legend(oh, ol, loc='upper right', framealpha=0.95,
-                      fontsize=10, title='Category', title_fontsize=11,
-                      edgecolor='gray', fancybox=False)
-
-    clean_axes(ax)
-    ax.tick_params(axis='both', labelsize=10)
+            leg = ax.legend(
+                oh, ol,
+                loc='upper left',
+                bbox_to_anchor=(1.02, 1.0),
+                frameon=False,
+                fontsize=5.6,
+                title='Category',
+                title_fontsize=5.8,
+                markerscale=1.4,
+                handletextpad=0.3,
+                borderaxespad=0.0,
+                labelspacing=0.32,
+            )
+            if leg.get_title() is not None:
+                leg.get_title().set_color(TEXT_COLOR)
+            for txt in leg.get_texts():
+                txt.set_color(TEXT_COLOR)
 
 # bar_panel
 def bar_panel(ax, df):
-    counts = [len(df[df['category'] == c]) for c in ('FSK', 'MSK')]
-    bars   = ax.bar(['FSK', 'MSK'], counts, color=[COLORS['FSK'], COLORS['MSK']],
-                    width=0.6, edgecolor='black', linewidth=1.2)
+    counts = [int((df['category'] == c).sum()) for c in ('FSK', 'MSK')]
+    x_pos = [0.0, 0.68]
+    bars = ax.bar(x_pos, counts, color=[COLORS['FSK'], COLORS['MSK']],
+                  width=0.46, edgecolor='#000000', linewidth=0.35)
+
+    max_cnt = max(counts) if counts else 0
+    y_upper = nice_upper(max_cnt * 1.18 if max_cnt > 0 else 10.0)
+    y_offset = y_upper * 0.02
 
     for bar, cnt in zip(bars, counts):
-        ax.text(bar.get_x() + bar.get_width() / 2., bar.get_height(),
+        ax.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + y_offset,
                 fmt_num(cnt), ha='center', va='bottom',
-                fontsize=12, fontweight='bold')
+                fontsize=5.8, fontweight='bold', color=TEXT_COLOR)
 
-    ax.set_ylabel('k-mer counts', fontsize=13)
+    ax.set_ylabel('k-mer counts', fontsize=6.0, labelpad=3.0, color=TEXT_COLOR)
+    ax.set_xlim(-0.42, 1.10)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(['FSK', 'MSK'])
+    ax.set_ylim(0.0, y_upper)
+    ax.set_yticks(nice_ticks(y_upper, nbins=5))
     ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: fmt_num(v)))
-    ax.yaxis.grid(True, alpha=0.2, linestyle='--', linewidth=0.5)
-    ax.set_axisbelow(True)
-    ax.set_ylim(0, (max(counts) if counts else 1) * 1.25)
 
-    clean_axes(ax)
-    ax.tick_params(axis='x', labelsize=11)
-    ax.tick_params(axis='y', labelsize=10)
+    clean_axes(ax, outward=0.0)
+    ax.spines['left'].set_bounds(0.0, y_upper)
+    ax.spines['bottom'].set_bounds(-0.42, 1.10)
+    ax.tick_params(axis='x', labelsize=6.0, pad=2.5, length=0, labelcolor=TEXT_COLOR)
+    ax.tick_params(axis='y', labelsize=5.8, pad=2.0, labelcolor=TEXT_COLOR)
 
 # create_sexplot
 def create_sexplot(df, out_path):
@@ -315,30 +408,41 @@ def create_sexplot(df, out_path):
     fc   = df['female_count'].values.astype(np.float32)
     cats = df['category'].values
 
-    fig = plt.figure(figsize=(11, 7))
-    gs  = GridSpec(1, 2, figure=fig, width_ratios=[2, 1], wspace=0.2)
+    fig = plt.figure(figsize=(SEXPLOT_W_IN, SEXPLOT_H_IN), facecolor='white')
+    gs  = GridSpec(1, 2, figure=fig, width_ratios=[1.75, 0.72], wspace=0.68)
 
     scatter_panel(fig.add_subplot(gs[0, 0]), mc, fc, cats)
     bar_panel(fig.add_subplot(gs[0, 1]), df)
 
-    fig.savefig(out_path, dpi=300, bbox_inches='tight', facecolor='white')
+    fig.subplots_adjust(left=0.11, right=0.98, top=0.94, bottom=0.18)
+    fig.savefig(out_path, dpi=RASTER_DPI, bbox_inches='tight', pad_inches=0.04, facecolor='white')
     plt.close(fig)
     output(f"Sex plot written to: {out_path}")
 
 # add_reflines
 def add_reflines(ax, lim):
-    xv = np.array([0.0, lim])
-    ax.plot(xv, xv * 1.0, color='red',   lw=1.5, ls='--', zorder=5, label='1:1')
-    ax.plot(xv, xv * 2.0, color='blue',  lw=1.5, ls='--', zorder=5, label='2:1 (female-biased)')
-    ax.plot(xv, xv * 0.5, color='green', lw=1.5, ls='--', zorder=5, label='1:2 (male-biased)')
+    ax.plot([0.0, lim],       [0.0, lim],       color='red',   lw=0.70, ls='--', zorder=5, label='1:1')
+    ax.plot([0.0, lim * 0.5], [0.0, lim],       color='blue',  lw=0.70, ls='--', zorder=5, label='2:1 (female-biased)')
+    ax.plot([0.0, lim],       [0.0, lim * 0.5], color='green', lw=0.70, ls='--', zorder=5, label='1:2 (male-biased)')
 
-def format_abundance_ax(ax, lim):
-    ax.set_xlim(0, lim)
-    ax.set_ylim(0, lim)
-    ax.set_xlabel('k-mer counts in males',   fontsize=11)
-    ax.set_ylabel('k-mer counts in females', fontsize=11)
-    ax.set_aspect('equal')
-    clean_axes(ax)
+def format_abundance_ax(ax, lim, pad_scatter=False):
+    if pad_scatter:
+        pad = 0.02 * lim
+        ax.set_xlim(-pad, lim + pad)
+        ax.set_ylim(-pad, lim + pad)
+    else:
+        ax.set_xlim(0.0, lim)
+        ax.set_ylim(0.0, lim)
+    ticks = nice_ticks(lim, nbins=5)
+    ax.set_xticks(ticks)
+    ax.set_yticks(ticks)
+    ax.set_xlabel('k-mer counts in males',   fontsize=6.0, labelpad=3.0, color=TEXT_COLOR)
+    ax.set_ylabel('k-mer counts in females', fontsize=6.0, labelpad=3.0, color=TEXT_COLOR)
+    ax.set_box_aspect(1)
+    clean_axes(ax, outward=0.0)
+    ax.spines['bottom'].set_bounds(0.0, lim)
+    ax.spines['left'].set_bounds(0.0, lim)
+    ax.tick_params(axis='both', labelsize=5.8, pad=2.0, labelcolor=TEXT_COLOR)
 
 def smooth_density(ax, x, y, lim, bins=400, sigma=3):
     h, _, _   = np.histogram2d(x, y, bins=[bins, bins], range=[[0, lim], [0, lim]])
@@ -350,7 +454,7 @@ def smooth_density(ax, x, y, lim, bins=400, sigma=3):
     cmap      = mcolors.LinearSegmentedColormap.from_list('smoothScatter', cmap_list)
 
     ax.imshow(h_display.T, origin='lower', aspect='equal',
-              extent=[0, lim, 0, lim], cmap=cmap, interpolation='bilinear')
+              extent=[0, lim, 0, lim], cmap=cmap, interpolation='bilinear', rasterized=True)
 
 # create_abundance_plot
 def create_abundance_plot(df, out_path):
@@ -359,22 +463,36 @@ def create_abundance_plot(df, out_path):
     x = df['male_count'].values.astype(np.float64)
     y = df['female_count'].values.astype(np.float64)
 
-    lim = float(np.ceil(np.percentile(np.concatenate([x, y]), 99)))
-    if lim <= 0:
-        lim = 10.0
+    raw_lim = float(np.ceil(np.percentile(np.concatenate([x, y]), 99)))
+    lim = nice_upper(raw_lim if raw_lim > 0 else 10.0)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5.5), constrained_layout=True)
-    fig.patch.set_facecolor('white')
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(ABUNDANCE_W_IN, ABUNDANCE_H_IN), facecolor='white')
 
-    ax1.scatter(x, y, s=1.5, c='black', alpha=0.35, linewidths=0, rasterized=True)
+    ax1.scatter(x, y, s=0.6, c='#27343C', alpha=0.35, linewidths=0, rasterized=True)
     add_reflines(ax1, lim)
-    format_abundance_ax(ax1, lim)
+    format_abundance_ax(ax1, lim, pad_scatter=True)
 
     smooth_density(ax2, x, y, lim)
     add_reflines(ax2, lim)
-    format_abundance_ax(ax2, lim)
+    format_abundance_ax(ax2, lim, pad_scatter=False)
 
-    fig.savefig(out_path, dpi=150, bbox_inches='tight', facecolor='white')
+    handles, labels = ax1.get_legend_handles_labels()
+    leg = fig.legend(
+        handles, labels,
+        loc='lower center',
+        bbox_to_anchor=(0.54, 0.01),
+        ncol=3,
+        frameon=False,
+        fontsize=5.6,
+        handlelength=1.6,
+        handletextpad=0.35,
+        columnspacing=1.1,
+    )
+    for txt in leg.get_texts():
+        txt.set_color(TEXT_COLOR)
+
+    fig.subplots_adjust(left=0.11, right=0.98, top=0.95, bottom=0.25, wspace=0.30)
+    fig.savefig(out_path, dpi=RASTER_DPI, bbox_inches='tight', pad_inches=0.04, facecolor='white')
     plt.close(fig)
     output(f"Abundance plot written to: {out_path}")
 
@@ -406,8 +524,8 @@ def main():
 
     df = load_data(args.input)
 
-    create_sexplot(df,        f"{prefix}_sexplot.{fmt}")
-    create_abundance_plot(df, f"{prefix}_abundance.{fmt}")
+    create_sexplot(df,        f"{prefix}.sexplot.{fmt}")
+    create_abundance_plot(df, f"{prefix}.abundance.{fmt}")
 
     info("SEXmer scan plotter complete.")
 
@@ -432,7 +550,7 @@ divide_mem() {
     local num unit mb result
     if [[ "$mem" =~ ^([0-9]+)([GgMmKk]?)$ ]]; then
         num="${BASH_REMATCH[1]}"
-        unit="${BASH_REMATCH[2]^^}"
+        unit="$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:lower:]' '[:upper:]')"
         case "$unit" in
             G) mb=$(( num * 1024 )) ;;
             M) mb="$num" ;;
@@ -593,12 +711,12 @@ awk '{print $1}' "$SCAN_TMPDIR/fsk_final.txt" > "$SCAN_TMPDIR/fsk_kmers.txt"
 info "Pre-computing MBK/FBK candidates using disk-based join..."
 
 join "$SCAN_TMPDIR/male_consistent.txt" "$SCAN_TMPDIR/union_counts.txt" \
-| awk -v ft="$FOLD_THRESHOLD" '$3 > 0 && $2 >= ft * $3 { print $1 }' \
+| awk -v ft="$FOLD_THRESHOLD" -v nm="$N_MALE" -v nf="$N_FEMALE" '$3 > 0 && $2 * nf >= ft * $3 * nm { print $1 }' \
 | join -v 1 - "$SCAN_TMPDIR/msk_kmers.txt" \
 > "$SCAN_TMPDIR/mbk_kmers.txt"
 
 join "$SCAN_TMPDIR/female_consistent.txt" "$SCAN_TMPDIR/union_counts.txt" \
-| awk -v ft="$FOLD_THRESHOLD" '$2 > 0 && $3 >= ft * $2 { print $1 }' \
+| awk -v ft="$FOLD_THRESHOLD" -v nm="$N_MALE" -v nf="$N_FEMALE" '$2 > 0 && $3 * nm >= ft * $2 * nf { print $1 }' \
 | join -v 1 - "$SCAN_TMPDIR/fsk_kmers.txt" \
 > "$SCAN_TMPDIR/fbk_kmers.txt"
 
@@ -710,8 +828,8 @@ output "FSK sequences written to: ${FSK_FA}"
 if [[ "$PLOT_ENABLED" -eq 1 ]]; then
     info "Generating visualization plots from main TSV output..."
     python3 "$PLOTTER" -i "$TSV_OUT" --prefix "$OUTPUT_PREFIX" --format "$PLOT_FORMAT"
-    SEX_PLOT="${OUTPUT_PREFIX}_sexplot.${PLOT_FORMAT}"
-    ABUNDANCE_PLOT="${OUTPUT_PREFIX}_abundance.${PLOT_FORMAT}"
+    SEX_PLOT="${OUTPUT_PREFIX}.sexplot.${PLOT_FORMAT}"
+    ABUNDANCE_PLOT="${OUTPUT_PREFIX}.abundance.${PLOT_FORMAT}"
     [[ -f "$SEX_PLOT" ]] || { error "Plotter did not produce output file: $SEX_PLOT"; exit 1; }
     [[ -f "$ABUNDANCE_PLOT" ]] || { error "Plotter did not produce output file: $ABUNDANCE_PLOT"; exit 1; }
     output "Sex plot written to: ${SEX_PLOT}"
@@ -723,15 +841,18 @@ fi
 # STEP 13: Tally category counts
 info "Tallying category counts..."
 
-declare -A CAT_COUNTS
+MSK_N=0
+FSK_N=0
+MBK_N=0
+FBK_N=0
 while IFS=$'\t' read -r cat cnt; do
-    CAT_COUNTS["$cat"]="$cnt"
+    case "$cat" in
+        MSK) MSK_N="$cnt" ;;
+        FSK) FSK_N="$cnt" ;;
+        MBK) MBK_N="$cnt" ;;
+        FBK) FBK_N="$cnt" ;;
+    esac
 done < <(awk -F'\t' 'NR > 1 { c[$4]++ } END { for (k in c) print k "\t" c[k] }' "$TSV_OUT")
-
-MSK_N=${CAT_COUNTS[MSK]:-0}
-FSK_N=${CAT_COUNTS[FSK]:-0}
-MBK_N=${CAT_COUNTS[MBK]:-0}
-FBK_N=${CAT_COUNTS[FBK]:-0}
 
 info "SEXmer scan complete."
 info "  MSK     : ${MSK_N}"

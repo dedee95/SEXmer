@@ -138,7 +138,7 @@ Optional:
   --fold-threshold     Specify fold-change cutoff for MBK/FBK          [default: 5]
   --seed               Specify random seed for neutral k-mer sampling  [default: 42]
   --no-plot            Do not generate any visualization
-  --plot-format        Specify plot format: svg, png, or pdf           [default: png]
+  --plot-format        Specify plot format: svg, png, or pdf           [default: svg]
   -h, --help           Show this help message and exit
 
 Categories:
@@ -154,8 +154,8 @@ Output files should be as follows:
 <prefix>.kmers.tsv        | Classified MSK, FSK, MBK, FBK, and neutral kmer in a .tsv file.
 <prefix>.MSK.fa           | MSK sequence in FASTA file, extracted from the .tsv file.
 <prefix>.FSK.fa           | FSK sequence in FASTA file, extracted from the .tsv file.
-<prefix>.sexplot.png      | Scatter plot for MSK, FSK, MBK, FBK, and neutral in left panel; Bar plot for FSK and MSK in right panel.
-<prefix>.abundance.png    | Abundance plot for MSK, FSK, MBK, FBK, and neutral. This is useful to see the abundance position of MSK or FSK.
+<prefix>.sexplot.svg      | Scatter plot for MSK, FSK, MBK, FBK, and neutral in left panel; Bar plot for FSK and MSK in right panel.
+<prefix>.abundance.svg    | Abundance plot for MSK, FSK, MBK, FBK, and neutral. This is useful to see the abundance position of MSK or FSK.
 ```
 An example of `<prefix>.sexplot.png`:
 
@@ -274,6 +274,7 @@ SIC mode:
   -f, --female          Known female dump files, separated by commas. Required only with --sic
 
 Optional:
+  --prefix              The prefix used on generated files             [default: sexmer]
   -s, --sample          Specify each sample names, separated by commas.
                         [default: derived from dump filename by removing .dump.gz/.dump]
   -k, --kmer-size       Specify k-mer size used for marker parsing     [default: 21]

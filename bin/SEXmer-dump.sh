@@ -82,7 +82,7 @@ done
 if [[ -n "$TRIGGER_SEQ" ]]; then
     [[ "$TRIGGER_SEQ" =~ ^[ACGTacgt]+$ ]] || {
         error "--trigger-seq must contain only ACGT characters. Got: '${TRIGGER_SEQ}'"; exit 1; }
-    TRIGGER_SEQ="${TRIGGER_SEQ^^}"
+    TRIGGER_SEQ="$(printf '%s' "$TRIGGER_SEQ" | tr '[:lower:]' '[:upper:]')"
 fi
 
 if [[ -n "$KMC_BIN" ]]; then

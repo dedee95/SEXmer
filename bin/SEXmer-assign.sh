@@ -46,6 +46,7 @@ SIC mode:
   -f, --female          Known female dump files, separated by commas. Required only with --sic
 
 Optional:
+  --prefix              The prefix used on generated files             [default: ${OUTPUT_PREFIX}]
   -s, --sample          Specify each sample names, separated by commas.
                         [default: derived from dump filename by removing .dump.gz/.dump]
   -k, --kmer-size       Specify k-mer size used for marker parsing     [default: ${KMER_SIZE}]
@@ -62,6 +63,7 @@ EOF
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --prefix)          OUTPUT_PREFIX="$2"; shift 2 ;;
         -i|--input)        UNKNOWN_INPUT="$2"; shift 2 ;;
         -s|--sample)       SAMPLE_INPUT="$2";  shift 2 ;;
         -m|--male)         MALE_INPUT="$2";    shift 2 ;;
@@ -292,6 +294,17 @@ def parse_fasta(path: str) -> Iterator[Tuple[str, str]]:
         if name is not None:
             yield name, "".join(chunks)
 
+def revcomp_code(code: int, k: int) -> int:
+    rc = 0
+    for _ in range(k):
+        rc = (rc << 2) | (3 - (code & 3))
+        code >>= 2
+    return rc
+
+def canonical_code(code: int, k: int) -> int:
+    rc = revcomp_code(code, k)
+    return code if code <= rc else rc
+
 def encode_kmer(seq: str, k: int) -> Optional[int]:
     if len(seq) != k:
         return None
@@ -302,7 +315,7 @@ def encode_kmer(seq: str, k: int) -> Optional[int]:
         if val is None:
             return None
         code = (code << 2) | val
-    return code
+    return canonical_code(code, k)
 
 def iter_encoded_kmers_from_sequence(seq: str, k: int) -> Iterator[int]:
     if len(seq) < k:
@@ -320,7 +333,7 @@ def iter_encoded_kmers_from_sequence(seq: str, k: int) -> Iterator[int]:
         code = ((code << 2) | val) & mask
         run += 1
         if run >= k:
-            yield code
+            yield canonical_code(code, k)
 
 def load_marker_kmers(path: str, k: int) -> Tuple[Set[int], Dict[str, int]]:
     kmers: Set[int] = set()
@@ -466,6 +479,7 @@ def scan_samples(samples: List[Tuple[int, str, str]], markers: Set[int], k: int,
 def write_scan_lite_script(path: str) -> None:
     script = r'''#!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 TMP="$1"
 THREADS="$2"
 K="$3"
@@ -894,7 +908,7 @@ def run_sic(args: argparse.Namespace) -> int:
             log("Info", f"SIC round {iteration}: using provided {marker_label} marker FASTA.")
             log("Info", f"  FASTA records       : {loaded_stats['records']}")
         elif markers_need_refresh:
-            msk, fsk, marker_stats = generate_sex_markers(male_current, female_current, args.kmer_size, os.path.dirname(args.out) or ".", args.threads)
+            msk, fsk, marker_stats = generate_sex_markers(male_current, female_current, args.kmer_size, args.tmpdir, args.threads)
             decision_markers = msk if marker_label == "MSK" else fsk
             msk_count = int(marker_stats["MSK"])
             fsk_count = int(marker_stats["FSK"])
@@ -1091,12 +1105,10 @@ def run_sic(args: argparse.Namespace) -> int:
         })
         markers_need_refresh = True
         final_markers = decision_markers
-        final_results = scan_samples(unknown_original, final_markers, args.kmer_size, args.threads)
-        final_model = build_classification_model([float(r["marker_ratio"]) for r in final_results])
 
     if not final_results:
-        if not final_markers:
-            msk, fsk, _marker_stats = generate_sex_markers(male_current, female_current, args.kmer_size, os.path.dirname(args.out) or ".", args.threads)
+        if markers_need_refresh or not final_markers:
+            msk, fsk, _marker_stats = generate_sex_markers(male_current, female_current, args.kmer_size, args.tmpdir, args.threads)
             final_markers = msk if marker_label == "MSK" else fsk
         final_results = scan_samples(unknown_original, final_markers, args.kmer_size, args.threads)
         final_model = build_classification_model([float(r["marker_ratio"]) for r in final_results])
@@ -1136,6 +1148,7 @@ def main() -> int:
     ap.add_argument("--kmer-size", type=int, required=True)
     ap.add_argument("--threads", type=int, required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--tmpdir", default=".")
     ap.add_argument("--sic-report")
     ap.add_argument("--sic", action="store_true")
     args = ap.parse_args()
@@ -1163,6 +1176,7 @@ PY_ARGS=(
     --kmer-size "$KMER_SIZE"
     --threads "$THREADS"
     --out "$REPORT_OUT"
+    --tmpdir "$ASSIGN_TMPDIR"
 )
 
 if [[ "$SIC_ENABLED" -eq 1 ]]; then

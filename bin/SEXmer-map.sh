@@ -265,7 +265,7 @@ def count_valid_sites_for_window(q_start: int, q_end: int, intervals: Sequence[T
         i += 1
     return total, new_hint
 
-def scan_chrom_int2bit(chrom: str, seq: str, markers: set, k: int, window: int, step: int) -> Tuple[str, int, int, int, int, str]:
+def scan_chrom_int2bit(chrom: str, seq: str, markers: set, k: int, window: int, step: int) -> Tuple[str, int, int, int, int, int, str]:
     seq_len = len(seq)
     starts = window_starts(seq_len, k, step)
     nwin = len(starts)
@@ -341,7 +341,7 @@ def scan_chrom_int2bit(chrom: str, seq: str, markers: set, k: int, window: int, 
         hits = counts[idx]
         hits_per_10kb = (hits / valid_sites * 10000.0) if valid_sites > 0 else 0.0
         rows.append(f"{chrom}\t{start}\t{end}\t{hits}\t{hits_per_10kb:.10g}\n")
-    return chrom, nwin, valid_kmers, skipped_non_acgt, total_hits, "".join(rows)
+    return chrom, seq_len, nwin, valid_kmers, skipped_non_acgt, total_hits, "".join(rows)
 
 def init_worker(markers: set, k: int, window: int, step: int) -> None:
     global _G_MARKERS, _G_K, _G_WINDOW, _G_STEP
@@ -350,7 +350,7 @@ def init_worker(markers: set, k: int, window: int, step: int) -> None:
     _G_WINDOW = window
     _G_STEP = step
 
-def scan_chrom_worker(item: Tuple[str, str]) -> Tuple[str, int, int, int, int, str]:
+def scan_chrom_worker(item: Tuple[str, str]) -> Tuple[str, int, int, int, int, int, str]:
     chrom, seq = item
     assert _G_MARKERS is not None and _G_K is not None and _G_WINDOW is not None and _G_STEP is not None
     return scan_chrom_int2bit(chrom, seq, _G_MARKERS, _G_K, _G_WINDOW, _G_STEP)
@@ -367,10 +367,10 @@ def run_kmer_scan(genome: str, markers: set, k: int, window: int, step: int, thr
         if threads <= 1:
             for chrom, seq in parse_fasta(genome):
                 chrom_count += 1
-                total_bases += len(seq)
                 log("Info", f"Scanning {chrom} ({len(seq)} bp)...")
-                _chrom, nwin, valid, skipped, hits, rows = scan_chrom_int2bit(chrom, seq, markers, k, window, step)
+                _chrom, seq_len, nwin, valid, skipped, hits, rows = scan_chrom_int2bit(chrom, seq, markers, k, window, step)
                 out.write(rows)
+                total_bases += seq_len
                 total_windows += nwin
                 total_valid_kmers += valid
                 total_skipped_n += skipped
@@ -380,16 +380,15 @@ def run_kmer_scan(genome: str, markers: set, k: int, window: int, step: int, thr
             log("Info", f"Using chromosome/contig-level multiprocessing with {threads} worker(s).")
             ctx = mp.get_context("fork") if hasattr(os, "fork") else mp.get_context("spawn")
             with ctx.Pool(processes=threads, initializer=init_worker, initargs=(markers, k, window, step)) as pool:
-                for chrom, nwin, valid, skipped, hits, rows in pool.imap(scan_chrom_worker, parse_fasta(genome), chunksize=1):
+                for chrom, seq_len, nwin, valid, skipped, hits, rows in pool.imap(scan_chrom_worker, parse_fasta(genome), chunksize=1):
                     chrom_count += 1
                     out.write(rows)
+                    total_bases += seq_len
                     total_windows += nwin
                     total_valid_kmers += valid
                     total_skipped_n += skipped
                     total_hits += hits
                     log("Info", f"  {chrom}: windows={nwin}, valid_kmers={valid}, skipped_N/non-ACGT={skipped}, marker_hits={hits}")
-            for _chrom, seq in parse_fasta(genome):
-                total_bases += len(seq)
     return chrom_count, total_bases, total_windows, total_valid_kmers, total_skipped_n, total_hits
 
 def parse_cigar_blocks(pos0: int, cigar: str) -> Tuple[List[Tuple[int, int]], int, int]:
@@ -662,13 +661,39 @@ import math
 import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
+import matplotlib
+matplotlib.use("Agg")
 import pandas as pd
 import matplotlib.pyplot as plt
-from matplotlib.ticker import MaxNLocator
+from matplotlib.ticker import FixedLocator
 
-DPI = 300
+DPI = 400
+MM_TO_IN = 1.0 / 25.4
+WIDTH_3U_IN = 135.0 * MM_TO_IN
+HEIGHT_DEFAULT_IN = 56.0 * MM_TO_IN
+TEXT_COLOR = "#27343C"
 COLORS = ["#0e616d", "#ffc348", "#1497a5", "#f76e68"]
 DEFAULT_FORMATS = ("svg",)
+
+plt.rcParams.update({
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"],
+    "font.size": 6.2,
+    "text.color": TEXT_COLOR,
+    "axes.labelcolor": TEXT_COLOR,
+    "axes.edgecolor": "#000000",
+    "axes.linewidth": 0.60,
+    "xtick.color": "#000000",
+    "ytick.color": "#000000",
+    "xtick.major.size": 2.4,
+    "ytick.major.size": 2.4,
+    "xtick.major.width": 0.60,
+    "ytick.major.width": 0.60,
+    "xtick.direction": "out",
+    "ytick.direction": "out",
+    "svg.fonttype": "none",
+    "pdf.fonttype": 42,
+})
 
 class TaggedFormatter(logging.Formatter):
     LEVEL_TAGS = {
@@ -801,8 +826,7 @@ def prepare_manhattan_data(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[dict]]:
     return pd.concat(pieces, ignore_index=True), chr_info
 
 def nice_y_upper(values: pd.Series) -> float:
-    """Return a rounded y-axis upper bound with a labeled top tick.
-    """
+    """Return a rounded y-axis upper bound with a labeled top tick."""
     max_val = float(values.max()) if len(values) else 0.0
     if not math.isfinite(max_val) or max_val <= 0:
         return 1.0
@@ -816,11 +840,127 @@ def nice_y_upper(values: pd.Series) -> float:
 
     return 10.0 * (10 ** exponent)
 
+def nice_y_ticks(y_upper: float, nbins: int = 5) -> List[float]:
+    if y_upper <= 0:
+        return [0.0, 1.0]
+    raw_step = y_upper / nbins
+    exp = math.floor(math.log10(raw_step))
+    frac = raw_step / (10.0 ** exp)
+    step = 10.0 * (10.0 ** exp)
+    for nf in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if frac <= nf:
+            step = nf * (10.0 ** exp)
+            break
+    ticks: List[float] = []
+    v = 0.0
+    while v < y_upper - 1e-9:
+        ticks.append(round(v, 10))
+        v += step
+    if not ticks:
+        ticks = [0.0]
+    if len(ticks) > 1 and (y_upper - ticks[-1]) < 0.35 * step:
+        ticks[-1] = y_upper
+    elif ticks[-1] < y_upper - 1e-9:
+        ticks.append(y_upper)
+    return ticks
+
 def choose_figsize(chr_count: int, width: Optional[float], height: Optional[float]) -> Tuple[float, float]:
-    if width is not None or height is not None:
-        return (width if width is not None else 16.0, height if height is not None else 5.3)
-    auto_width = min(max(14.0, chr_count * 0.55), 28.0)
-    return (auto_width, 5.3)
+    w = width if width is not None else WIDTH_3U_IN
+    h = height if height is not None else HEIGHT_DEFAULT_IN
+    return (w, h)
+
+def layout_chr_labels(
+    chr_info: Sequence[dict],
+    x_left: float,
+    x_right: float,
+    fig_width_in: float,
+) -> Tuple[List[float], List[str], float, float, str]:
+    """Return (positions_mb, labels, fontsize, rotation, ha) with guaranteed zero overlap."""
+    span_mb = max(x_right - x_left, 1e-6)
+    plot_width_pt = fig_width_in * 72.0 * 0.87
+
+    entries = []
+    for item in chr_info:
+        center_mb = item["center"] / 1e6
+        length_mb = max((item["end"] - item["start"]) / 1e6, 0.0)
+        label = strip_chr_prefix(item["chr"])
+        x_pt = (center_mb - x_left) / span_mb * plot_width_pt
+        entries.append((center_mb, label, length_mb, x_pt))
+
+    def label_width_pt(text: str, font_pt: float, rotation: float) -> float:
+        if rotation == 0:
+            return len(text) * font_pt * 0.62 + 3.0
+        if rotation <= 45:
+            return font_pt * 1.45 + 2.5
+        return font_pt * 1.15 + 2.0
+
+    def all_fit(subset: Sequence[Tuple[float, str, float, float]], font_pt: float, rotation: float) -> bool:
+        ordered = sorted(subset, key=lambda e: e[3])
+        for a, b in zip(ordered, ordered[1:]):
+            req = 0.5 * (label_width_pt(a[1], font_pt, rotation) + label_width_pt(b[1], font_pt, rotation))
+            if (b[3] - a[3]) < req:
+                return False
+        return True
+
+    def greedy_place(font_pt: float, rotation: float) -> Tuple[List[float], List[str]]:
+        # Prioritize longer chromosomes so primary chromosomes are always labeled
+        ranked = sorted(entries, key=lambda e: (-e[2], e[3]))
+        placed: List[Tuple[float, str, float, float]] = []
+        for cand in ranked:
+            w_cand = label_width_pt(cand[1], font_pt, rotation)
+            if rotation == 0 and ((cand[3] - 0.5 * w_cand) < -2.0 or (cand[3] + 0.5 * w_cand) > (plot_width_pt + 2.0)):
+                continue
+            conflict = False
+            for p in placed:
+                w_p = label_width_pt(p[1], font_pt, rotation)
+                if abs(cand[3] - p[3]) < 0.5 * (w_cand + w_p):
+                    conflict = True
+                    break
+            if not conflict:
+                placed.append(cand)
+        placed.sort(key=lambda e: e[0])
+        return [e[0] for e in placed], [e[1] for e in placed]
+
+    major_entries = [e for e in entries if e[2] >= 0.015 * span_mb] or entries
+
+    if all_fit(entries, 6.0, 0.0):
+        return [e[0] for e in entries], [e[1] for e in entries], 6.0, 0.0, "center"
+    if all_fit(entries, 5.4, 0.0):
+        return [e[0] for e in entries], [e[1] for e in entries], 5.4, 0.0, "center"
+    if len(major_entries) < len(entries) and all_fit(major_entries, 6.0, 0.0):
+        pos, lbls = greedy_place(6.0, 0.0)
+        return pos, lbls, 6.0, 0.0, "center"
+    if all_fit(entries, 5.8, 45.0):
+        return [e[0] for e in entries], [e[1] for e in entries], 5.8, 45.0, "right"
+    if all_fit(entries, 5.5, 90.0):
+        return [e[0] for e in entries], [e[1] for e in entries], 5.5, 90.0, "center"
+
+    if len(major_entries) <= 35 and all_fit(major_entries, 5.8, 45.0):
+        pos, lbls = greedy_place(5.8, 45.0)
+        return pos, lbls, 5.8, 45.0, "right"
+    pos, lbls = greedy_place(5.5, 90.0)
+    return pos, lbls, 5.5, 90.0, "center"
+
+def filter_boundary_ticks(
+    chr_info: Sequence[dict],
+    x_left: float,
+    x_right: float,
+    fig_width_in: float,
+    min_gap_pt: float = 2.0,
+) -> List[float]:
+    span_mb = max(x_right - x_left, 1e-6)
+    plot_width_pt = fig_width_in * 72.0 * 0.87
+    raw = [0.0] + [item["end"] / 1e6 for item in chr_info]
+    kept: List[float] = []
+    last_pt = -1e9
+    for v in raw:
+        pt = (v - x_left) / span_mb * plot_width_pt
+        if not kept or (pt - last_pt) >= min_gap_pt:
+            kept.append(v)
+            last_pt = pt
+    if raw and kept and abs(kept[-1] - raw[-1]) > 1e-9:
+        kept[-1] = raw[-1]
+    return kept
 
 def create_plot(
     df: pd.DataFrame,
@@ -832,57 +972,78 @@ def create_plot(
     height: Optional[float],
 ) -> None:
     figsize = choose_figsize(len(chr_info), width, height)
-    fig, ax = plt.subplots(figsize=figsize, dpi=DPI)
+    fig, ax = plt.subplots(figsize=figsize, facecolor="white")
 
-    for item in chr_info:
-        chrom = item["chr"]
-        chr_df = df[df["chr"] == chrom].sort_values("cum_pos")
-        if chr_df.empty:
-            continue
-        x = chr_df["cum_pos"] / 1e6
-        y = chr_df["plot_value"]
-        if plot_type == "line":
-            ax.plot(x, y, color=item["color"], linewidth=0.9, alpha=0.9, rasterized=True)
-        elif plot_type == "bar":
-            step = chr_df["cum_pos"].diff().median()
-            width_mb = (step if pd.notna(step) and step > 0 else 100_000) / 1e6
-            ax.bar(x, y, color=item["color"], width=width_mb, alpha=0.9, edgecolor="none", rasterized=True)
-        else:
-            ax.scatter(x, y, c=item["color"], s=10, alpha=0.75, edgecolors="none", rasterized=True)
+    if plot_type == "scatter":
+        color_map = {item["chr"]: item["color"] for item in chr_info}
+        colors_col = df["chr"].map(color_map)
+        for col_hex in COLORS:
+            sub = df[colors_col == col_hex]
+            if sub.empty:
+                continue
+            ax.scatter(
+                sub["cum_pos"] / 1e6,
+                sub["plot_value"],
+                c=col_hex,
+                s=2.4,
+                alpha=0.80,
+                edgecolors="none",
+                linewidths=0,
+                rasterized=True,
+            )
+    else:
+        grouped = {chrom: g.sort_values("cum_pos") for chrom, g in df.groupby("chr", sort=False)}
+        for item in chr_info:
+            chr_df = grouped.get(item["chr"])
+            if chr_df is None or chr_df.empty:
+                continue
+            x = chr_df["cum_pos"] / 1e6
+            y = chr_df["plot_value"]
+            if plot_type == "line":
+                ax.fill_between(x, 0, y, color=item["color"], alpha=0.25, linewidth=0, rasterized=True)
+                ax.plot(x, y, color=item["color"], linewidth=0.65, alpha=0.90, rasterized=True)
+            elif plot_type == "bar":
+                step = chr_df["cum_pos"].diff().median()
+                width_mb = (step if pd.notna(step) and step > 0 else 100_000) / 1e6
+                ax.bar(x, y, color=item["color"], width=width_mb, alpha=0.90, edgecolor="none", rasterized=True)
 
-    tick_positions = [0.0] + [item["end"] / 1e6 for item in chr_info]
-    tick_labels = [""] + [strip_chr_prefix(item["chr"]) for item in chr_info]
-    ax.set_xticks(tick_positions)
-    ax.set_xticklabels(tick_labels, fontweight="bold", rotation=0)
-    ax.set_xlim(left=0, right=max(tick_positions) if tick_positions else None)
+    x_left = 0.0
+    x_right = max((item["end"] / 1e6 for item in chr_info), default=float(df["cum_pos"].max() / 1e6))
+    x_pad = max((x_right - x_left) * 0.008, 1e-6)
+    ax.set_xlim(left=x_left - x_pad, right=x_right + x_pad)
 
-    ax.set_xlabel("Chromosome", fontsize=18, labelpad=10)
-    ax.set_ylabel(y_label, fontsize=18, labelpad=10)
+    tick_pos, tick_lbls, x_fs, x_rot, x_ha = layout_chr_labels(chr_info, x_left, x_right, figsize[0])
+    ax.set_xticks(tick_pos)
+    ax.set_xticklabels(tick_lbls, fontsize=x_fs, rotation=x_rot, ha=x_ha, color=TEXT_COLOR)
+
+    boundary_ticks = filter_boundary_ticks(chr_info, x_left, x_right, figsize[0])
+    ax.xaxis.set_minor_locator(FixedLocator(boundary_ticks))
+    ax.tick_params(axis="x", which="minor", length=1.8, width=0.45, color="#555555", direction="out")
+    ax.tick_params(axis="x", which="major", length=0.0, pad=3.0)
+
+    ax.set_xlabel("Chromosome", fontsize=6.5, labelpad=3.5, color=TEXT_COLOR)
+    ax.set_ylabel(y_label, fontsize=6.5, labelpad=3.5, color=TEXT_COLOR)
 
     y_upper = nice_y_upper(df["plot_value"])
-
-    y_lower = -0.02 * y_upper
-    ax.set_ylim(y_lower, y_upper)
-    ax.yaxis.set_major_locator(MaxNLocator(nbins=6, prune=None, steps=[1, 2, 2.5, 5, 10]))
-    ticks = [tick for tick in ax.get_yticks() if 0 <= tick < y_upper]
-    if 0.0 not in ticks:
-        ticks.insert(0, 0.0)
-    if not ticks or ticks[-1] != y_upper:
-        ticks.append(y_upper)
-    ax.set_yticks(ticks)
-
-    ax.tick_params(axis="x", which="major", labelsize=12, length=6, width=1, direction="out", pad=8)
-    ax.tick_params(axis="y", which="major", labelsize=13, length=6, width=1, direction="out", pad=8)
+    y_lower = -0.025 * y_upper
+    ax.set_ylim(y_lower, y_upper * 1.02)
+    ax.set_yticks(nice_y_ticks(y_upper, nbins=5))
+    ax.tick_params(axis="y", which="major", labelsize=6.2, length=2.4, width=0.60, direction="out", pad=2.5, labelcolor=TEXT_COLOR)
 
     ax.grid(False)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_position(("outward", 8))
-    ax.spines["bottom"].set_position(("outward", 5))
-    ax.spines["left"].set_bounds(0, y_upper)
+    ax.spines["left"].set_linewidth(0.60)
+    ax.spines["bottom"].set_linewidth(0.60)
+    ax.spines["left"].set_color("#000000")
+    ax.spines["bottom"].set_color("#000000")
+    ax.spines["left"].set_position(("outward", 3.0))
+    ax.spines["bottom"].set_position(("outward", 0.0))
+    ax.spines["left"].set_bounds(0.0, y_upper)
+    ax.spines["bottom"].set_bounds(x_left, x_right)
 
-    fig.tight_layout()
-    fig.savefig(output_file, dpi=DPI, bbox_inches="tight")
+    fig.tight_layout(pad=0.35)
+    fig.savefig(output_file, dpi=DPI, bbox_inches="tight", pad_inches=0.04, facecolor="white")
     plt.close(fig)
 
 def default_output_stem(input_path: Path, input_type: str) -> str:
