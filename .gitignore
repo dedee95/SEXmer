@@ -1,10 +1,19 @@
+# Build artifacts & local backup binary
+/target
+/SEXmer
+**/*.rs.bk
+
+# OS & editor junk
+.DS_Store
 __pycache__/
 *.pyc
-.DS_Store
+.*.swp
+
+# Archives & working docs
+*.tar.gz
 docs/SEXmer.pptx
-/target
-**/*.rs.bk
-.DS_Store
+
+# Runtime outputs & temporary files
 .*_download.*
 *.tmp
 *.skd
@@ -12,4 +21,7 @@ docs/SEXmer.pptx
 *.pdf
 *.tsv
 run.log
+
+# Allow curated assets inside docs/ or test/
+!docs/*.svg
 !test/*

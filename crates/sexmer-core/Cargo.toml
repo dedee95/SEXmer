@@ -1,0 +1,14 @@
+[package]
+name = "sexmer-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+memchr.workspace = true
+minimap2-pure-rs.workspace = true

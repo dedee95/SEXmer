@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sexmer-core",
+    "crates/sexmer-plot",
+    "crates/sexmer-cli",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Dede Kurniawan <dedekurniawan@genomics.cn>"]
+repository = "https://github.com/dedee95/SEXmer"
+
+[workspace.dependencies]
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+rayon = "1.12"
+rustc-hash = "2.1"
+memchr = "2.7"
+png = { version = "0.18", default-features = false, features = ["zlib-rs"] }
+minimap2-pure-rs = "0.5.3"
+sexmer-core = { path = "crates/sexmer-core" }
+sexmer-plot = { path = "crates/sexmer-plot" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

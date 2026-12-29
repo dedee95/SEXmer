@@ -1,0 +1,15 @@
+[package]
+name = "sexmer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "SEXmer"
+path = "src/main.rs"
+
+[dependencies]
+sexmer-core.workspace = true
+sexmer-plot.workspace = true
