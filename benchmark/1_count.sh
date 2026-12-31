@@ -22,7 +22,7 @@ RESULTS_TSV="${OUTDIR}/1_count_benchmark.tsv"
 THREADS=10
 MEM_GB=32
 KMER_SIZE=21
-MIN_KMER=3
+MIN_KMER=1
 JF_HASH_SIZE="2G"     # ~10-14 GiB RAM for k=21 (within MEM_GB=32)
 STRICT_CPU_PIN=1      # 1 = pin to exact THREADS cores via taskset (Linux)
 CLEAN_OUTPUTS=0       # 1 = remove tool outputs after measuring size & k-mer count
