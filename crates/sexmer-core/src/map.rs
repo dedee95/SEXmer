@@ -1776,7 +1776,7 @@ mod tests {
         run_read_validation_with_limits(
             &genome,
             &chroms,
-            &[reads.clone()],
+            std::slice::from_ref(&reads),
             MapPreset::Sr,
             500,
             250,
