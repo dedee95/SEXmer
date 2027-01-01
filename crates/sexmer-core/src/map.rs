@@ -22,8 +22,14 @@ use std::path::{Path, PathBuf};
 
 const SMALL_BATCH_BASES: usize = 32 * 1024 * 1024;
 const CHROM_PARALLEL_THRESHOLD: usize = 8 * 1024 * 1024;
-const MM2_INDEX_BATCH_BASES: u64 = 1_000_000_000;
-const MM2_MULTIGZ_BATCH_BASES: usize = 500_000_000;
+const MM2_INDEX_BATCH_BASES: u64 = 700_000_000;
+const MM2_STREAM_BATCH_BASES: usize = 700_000_000;
+/// Maximum single sequence length passed directly to minimap2 (safely below `i32::MAX` = 2.147 Gb).
+/// Chromosomes longer than this (e.g. 3-4 Gb chromosomes in Zamia integrifolia) are transparently
+/// split into overlapping chunks during read alignment and translated back to 64-bit coordinates.
+const MM2_MAX_CHROM_LEN: usize = 1_500_000_000;
+const MM2_CHUNK_LEN: usize = 750_000_000;
+const MM2_CHUNK_OVERLAP: usize = 100_000;
 
 /// Detect BGZF (blocked gzip, RFC 1952 FEXTRA + 'BC' subfield) which requires `MultiGzDecoder`.
 fn is_bgzf_file(path: &Path) -> std::io::Result<bool> {
@@ -164,8 +170,8 @@ pub struct MapConfig {
 #[derive(Clone, Debug)]
 pub struct WindowPoint {
     pub chr_idx: u32,
-    pub start: u32,
-    pub end: u32,
+    pub start: u64,
+    pub end: u64,
     pub value: f32,
 }
 
@@ -177,11 +183,25 @@ pub struct ManhattanData {
 }
 
 #[derive(Clone, Debug)]
+pub struct CandidateSdr {
+    pub chr: String,
+    pub start: u64,
+    pub end: u64,
+    pub length_bp: u64,
+    pub peak_value: f64,
+    pub fold_over_baseline: f64,
+    pub n_windows: usize,
+    pub source: &'static str,
+}
+
+#[derive(Clone, Debug)]
 pub struct MapResult {
     pub kmer_tsv_path: PathBuf,
     pub kmer_manhattan: ManhattanData,
     pub reads_tsv_path: Option<PathBuf>,
     pub reads_manhattan: Option<ManhattanData>,
+    pub sdr_tsv_path: Option<PathBuf>,
+    pub candidate_sdrs: Vec<CandidateSdr>,
 }
 
 enum MarkerSet {
@@ -499,16 +519,25 @@ fn scan_chrom_2bit(
     }
 }
 
-/// Extract aligned reference intervals `[start, end)` from a minimap2 `AlignReg`.
-fn reg_aligned_blocks(reg: &AlignReg) -> Vec<(usize, usize)> {
+/// Compact aligned reference interval storage: avoids per-read `Vec` heap allocations for the
+/// common single-block case while preserving exact multi-block CIGAR coordinates for gapped/spliced reads.
+#[derive(Clone, Debug)]
+enum HitSpans {
+    Single(usize, usize),
+    Multi(Vec<(usize, usize)>),
+}
+
+/// Extract aligned reference intervals `[start, end)` from a minimap2 `AlignReg`, shifted by `offset`.
+fn reg_aligned_spans(reg: &AlignReg, offset: usize) -> Option<HitSpans> {
     let rs = reg.rs.max(0) as usize;
     let re = reg.re.max(0) as usize;
     if re <= rs {
-        return Vec::new();
+        return None;
     }
     if let Some(ref extra) = reg.extra {
         if !extra.cigar.is_empty() {
-            let mut blocks = Vec::new();
+            let mut first: Option<(usize, usize)> = None;
+            let mut multi: Option<Vec<(usize, usize)>> = None;
             let mut ref_pos = rs;
             for &cval in &extra.cigar.0 {
                 let (op, len) = Cigar::decode(cval);
@@ -516,7 +545,25 @@ fn reg_aligned_blocks(reg: &AlignReg) -> Vec<(usize, usize)> {
                 match op {
                     CigarOp::Match | CigarOp::EqMatch | CigarOp::XMismatch => {
                         if l > 0 {
-                            blocks.push((ref_pos, ref_pos + l));
+                            let s = offset + ref_pos;
+                            let e = s + l;
+                            if let Some(ref mut v) = multi {
+                                if let Some(last) = v.last_mut() {
+                                    if last.1 == s {
+                                        last.1 = e;
+                                    } else {
+                                        v.push((s, e));
+                                    }
+                                }
+                            } else if let Some((fs, fe)) = first {
+                                if fe == s {
+                                    first = Some((fs, e));
+                                } else {
+                                    multi = Some(vec![(fs, fe), (s, e)]);
+                                }
+                            } else {
+                                first = Some((s, e));
+                            }
                             ref_pos += l;
                         }
                     }
@@ -526,12 +573,15 @@ fn reg_aligned_blocks(reg: &AlignReg) -> Vec<(usize, usize)> {
                     _ => {}
                 }
             }
-            if !blocks.is_empty() {
-                return blocks;
+            if let Some(v) = multi {
+                return Some(HitSpans::Multi(v));
+            }
+            if let Some((s, e)) = first {
+                return Some(HitSpans::Single(s, e));
             }
         }
     }
-    vec![(rs, re)]
+    Some(HitSpans::Single(offset + rs, offset + re))
 }
 
 struct CoveragePrefix {
@@ -614,7 +664,8 @@ impl CoveragePrefix {
     }
 }
 
-/// Pure-Rust `minimap2-pure-rs` read validation using streaming multi-part index (`IdxReader`).
+/// Pure-Rust `minimap2-pure-rs` read validation using streaming multi-part index (`IdxReader`)
+/// with automatic overlapping chunking for giant chromosomes (>1.5 Gb, e.g. 3-4 Gb cycad chromosomes).
 #[allow(clippy::too_many_arguments)]
 fn run_read_validation(
     genome_path: &Path,
@@ -626,6 +677,37 @@ fn run_read_validation(
     out_tsv: &Path,
     pool: &rayon::ThreadPool,
     logger: &Logger,
+) -> Result<ManhattanData, String> {
+    run_read_validation_with_limits(
+        genome_path,
+        chroms,
+        read_files,
+        preset_kind,
+        window,
+        step,
+        out_tsv,
+        pool,
+        logger,
+        MM2_MAX_CHROM_LEN,
+        MM2_CHUNK_LEN,
+        MM2_CHUNK_OVERLAP,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_read_validation_with_limits(
+    genome_path: &Path,
+    chroms: &[(String, usize)],
+    read_files: &[PathBuf],
+    preset_kind: MapPreset,
+    window: usize,
+    step: usize,
+    out_tsv: &Path,
+    pool: &rayon::ThreadPool,
+    logger: &Logger,
+    max_chrom_len: usize,
+    chunk_len: usize,
+    chunk_overlap: usize,
 ) -> Result<ManhattanData, String> {
     let effective_preset = if preset_kind == MapPreset::Auto {
         let (det, med_len, mean_q) = detect_read_preset(read_files)?;
@@ -718,8 +800,8 @@ fn run_read_validation(
                     .map_err(|e| e.to_string())?;
                 points.push(WindowPoint {
                     chr_idx: chr_idx as u32,
-                    start: start as u32,
-                    end: end as u32,
+                    start: start as u64,
+                    end: end as u64,
                     value: 0.0,
                 });
                 start += step;
@@ -747,16 +829,17 @@ fn run_read_validation(
         .map(|(i, (name, _))| (name.as_str(), i))
         .collect();
 
-    // Best primary alignment per query slot across all index parts: (score, chrom_idx, blocks)
-    type AlnHit = (i32, usize, Vec<(usize, usize)>);
-    type SlotHit = (usize, i32, usize, Vec<(usize, usize)>);
+    // Best primary alignment per query slot across all index parts: (score, chrom_idx, spans)
+    type AlnHit = (i32, usize, HitSpans);
+    type SlotHit = (usize, i32, usize, HitSpans);
     let mut best_hits: Vec<Option<AlnHit>> = vec![None; n_slots];
 
     let align_index_part = |mi: &MmIdx,
                             part_num: usize,
+                            rid_to_origin: &[Option<(usize, usize)>],
                             best_hits: &mut [Option<AlnHit>]| {
         logger.info(&format!(
-            "Aligning against minimap2 index part {} ({} target sequences)...",
+            "Aligning against minimap2 index part {} ({} target sequence(s))...",
             part_num,
             mi.seqs.len()
         ));
@@ -767,12 +850,6 @@ fn run_read_validation(
             mo.flag |= MapFlags::SR | MapFlags::FRAG_MODE | MapFlags::WEAK_PAIRING;
         }
         mapopt_update(&mut mo, mi);
-
-        let rid_to_global: Vec<Option<usize>> = mi
-            .seqs
-            .iter()
-            .map(|s| chrom_name_to_idx.get(s.name.as_str()).copied())
-            .collect();
 
         let part_hits: Vec<SlotHit> = pool.install(|| match &queries {
             QuerySet::Paired(pairs) => pairs
@@ -788,10 +865,10 @@ fn run_read_validation(
                             .find(|r| r.parent == r.id && r.rid >= 0)
                             .or_else(|| mres.regs.first())
                         {
-                            if let Some(Some(gidx)) = rid_to_global.get(reg.rid as usize) {
-                                let blocks = reg_aligned_blocks(reg);
-                                if !blocks.is_empty() {
-                                    out.push((pair_idx * 2 + mate_i, reg.score, *gidx, blocks));
+                            if let Some(Some((gidx, offset))) = rid_to_origin.get(reg.rid as usize)
+                            {
+                                if let Some(spans) = reg_aligned_spans(reg, *offset) {
+                                    out.push((pair_idx * 2 + mate_i, reg.score, *gidx, spans));
                                 }
                             }
                         }
@@ -809,40 +886,38 @@ fn run_read_validation(
                         .iter()
                         .find(|r| r.parent == r.id && r.rid >= 0)
                         .or_else(|| mres.regs.first())?;
-                    let gidx = (*rid_to_global.get(reg.rid as usize)?)?;
-                    let blocks = reg_aligned_blocks(reg);
-                    if blocks.is_empty() {
-                        None
-                    } else {
-                        Some((idx, reg.score, gidx, blocks))
-                    }
+                    let (gidx, offset) = (*rid_to_origin.get(reg.rid as usize)?)?;
+                    let spans = reg_aligned_spans(reg, offset)?;
+                    Some((idx, reg.score, gidx, spans))
                 })
                 .collect(),
         });
 
-        for (slot, score, gidx, blocks) in part_hits {
+        for (slot, score, gidx, spans) in part_hits {
             let replace = match &best_hits[slot] {
                 None => true,
                 Some((prev_score, _, _)) => score > *prev_score,
             };
             if replace {
-                best_hits[slot] = Some((score, gidx, blocks));
+                best_hits[slot] = Some((score, gidx, spans));
             }
         }
     };
 
-    let run_multigz_fallback = |best_hits: &mut [Option<AlnHit>]| -> Result<(), String> {
+    let run_chunked_stream = |best_hits: &mut [Option<AlnHit>]| -> Result<(), String> {
         let is_hpc = io.flag.contains(IdxFlags::HPC);
         let mut reader = FastxReader::open(genome_path)
             .map_err(|e| format!("Failed opening genome '{}': {}", genome_path.display(), e))?;
         let mut rec = SeqRecord::default();
         let mut batch_names: Vec<String> = Vec::new();
         let mut batch_seqs: Vec<Vec<u8>> = Vec::new();
+        let mut batch_origins: Vec<Option<(usize, usize)>> = Vec::new();
         let mut batch_bases = 0usize;
         let mut part_num = 0usize;
 
         let flush_batch = |batch_names: &mut Vec<String>,
                            batch_seqs: &mut Vec<Vec<u8>>,
+                           batch_origins: &mut Vec<Option<(usize, usize)>>,
                            part_num: &mut usize,
                            best_hits: &mut [Option<AlnHit>]|
          -> Result<(), String> {
@@ -860,12 +935,15 @@ fn run_read_validation(
                 Some(&name_refs),
             ) {
                 *part_num += 1;
-                align_index_part(&mi, *part_num, best_hits);
+                align_index_part(&mi, *part_num, batch_origins, best_hits);
             }
             batch_names.clear();
             batch_seqs.clear();
+            batch_origins.clear();
             Ok(())
         };
+
+        let chunk_step = chunk_len.saturating_sub(chunk_overlap).max(1);
 
         while reader
             .next_record(&mut rec)
@@ -875,25 +953,89 @@ fn run_read_validation(
                 continue;
             }
             let name = String::from_utf8_lossy(rec.id()).to_string();
+            let gidx = chrom_name_to_idx.get(name.as_str()).copied();
             let len = rec.seq.len();
-            if batch_bases > 0 && batch_bases + len > MM2_MULTIGZ_BATCH_BASES {
-                flush_batch(&mut batch_names, &mut batch_seqs, &mut part_num, best_hits)?;
+
+            if len > max_chrom_len {
+                // Flush pending normal contigs before indexing overlapping chunks of a giant (>1.5 Gb) chromosome
+                flush_batch(
+                    &mut batch_names,
+                    &mut batch_seqs,
+                    &mut batch_origins,
+                    &mut part_num,
+                    best_hits,
+                )?;
                 batch_bases = 0;
+
+                let mut cstart = 0usize;
+                let mut cidx = 0usize;
+                while cstart < len {
+                    let cend = (cstart + chunk_len).min(len);
+                    cidx += 1;
+                    let cname = format!("{}__chunk{}", name, cidx);
+                    let slice_ref = [&rec.seq[cstart..cend]];
+                    let name_ref = [cname.as_str()];
+                    let origin = [gidx.map(|g| (g, cstart))];
+                    if let Some(mi) = MmIdx::build_from_str(
+                        io.w as i32,
+                        io.k as i32,
+                        is_hpc,
+                        io.bucket_bits as i32,
+                        &slice_ref,
+                        Some(&name_ref),
+                    ) {
+                        part_num += 1;
+                        align_index_part(&mi, part_num, &origin, best_hits);
+                    }
+                    if cend >= len {
+                        break;
+                    }
+                    cstart += chunk_step;
+                }
+            } else {
+                if batch_bases > 0 && batch_bases + len > MM2_STREAM_BATCH_BASES {
+                    flush_batch(
+                        &mut batch_names,
+                        &mut batch_seqs,
+                        &mut batch_origins,
+                        &mut part_num,
+                        best_hits,
+                    )?;
+                    batch_bases = 0;
+                }
+                batch_names.push(name);
+                batch_seqs.push(rec.seq.clone());
+                batch_origins.push(gidx.map(|g| (g, 0)));
+                batch_bases += len;
             }
-            batch_names.push(name);
-            batch_seqs.push(rec.seq.clone());
-            batch_bases += len;
         }
-        flush_batch(&mut batch_names, &mut batch_seqs, &mut part_num, best_hits)?;
+        flush_batch(
+            &mut batch_names,
+            &mut batch_seqs,
+            &mut batch_origins,
+            &mut part_num,
+            best_hits,
+        )?;
         Ok(())
     };
 
     let expected_total_bases: u64 = chroms.iter().map(|(_, l)| *l as u64).sum();
+    let max_seen_len = chroms.iter().map(|(_, l)| *l).max().unwrap_or(0);
+    let has_giant_chrom = max_seen_len > max_chrom_len;
     let bgzf = is_bgzf_file(genome_path).unwrap_or(false);
 
-    if bgzf {
+    if has_giant_chrom {
+        logger.info(&format!(
+            "Giant chromosome detected (max={} bp > {} bp limit); streaming with overlapping {} bp chunks ({} bp overlap) to avoid 32-bit coordinate overflow",
+            fmt_commas(max_seen_len as u64),
+            fmt_commas(max_chrom_len as u64),
+            fmt_commas(chunk_len as u64),
+            fmt_commas(chunk_overlap as u64),
+        ));
+        run_chunked_stream(&mut best_hits)?;
+    } else if bgzf {
         logger.info("BGZF-compressed genome detected; streaming via MultiGzDecoder indexer");
-        run_multigz_fallback(&mut best_hits)?;
+        run_chunked_stream(&mut best_hits)?;
     } else {
         let genome_str = genome_path.to_string_lossy();
         let mut idx_reader = IdxReader::open(
@@ -924,7 +1066,12 @@ fn run_read_validation(
             part_num += 1;
             indexed_seqs += mi.seqs.len();
             indexed_bases += mi.seqs.iter().map(|s| s.len as u64).sum::<u64>();
-            align_index_part(&mi, part_num, &mut best_hits);
+            let rid_to_origin: Vec<Option<(usize, usize)>> = mi
+                .seqs
+                .iter()
+                .map(|s| chrom_name_to_idx.get(s.name.as_str()).map(|&g| (g, 0usize)))
+                .collect();
+            align_index_part(&mi, part_num, &rid_to_origin, &mut best_hits);
             // `mi` drops here before building next index part, keeping peak RAM bounded!
         }
 
@@ -937,7 +1084,7 @@ fn run_read_validation(
                 chroms.len()
             ));
             best_hits.fill(None);
-            run_multigz_fallback(&mut best_hits)?;
+            run_chunked_stream(&mut best_hits)?;
         }
     }
 
@@ -945,17 +1092,25 @@ fn run_read_validation(
     let mut events_by_chr: Vec<Vec<(usize, i32)>> = vec![Vec::new(); chroms.len()];
     let mut aligned_count = 0u64;
     for hit in best_hits.into_iter().flatten() {
-        let (_score, gidx, blocks) = hit;
+        let (_score, gidx, spans) = hit;
         let chr_len = chroms[gidx].1;
         let evs = &mut events_by_chr[gidx];
         let mut added = false;
-        for (b_start, b_end) in blocks {
+        let mut push_span = |b_start: usize, b_end: usize| {
             let s = b_start.min(chr_len);
             let e = b_end.min(chr_len);
             if e > s {
                 evs.push((s, 1));
                 evs.push((e, -1));
                 added = true;
+            }
+        };
+        match spans {
+            HitSpans::Single(s, e) => push_span(s, e),
+            HitSpans::Multi(v) => {
+                for (s, e) in v {
+                    push_span(s, e);
+                }
             }
         }
         if added {
@@ -984,8 +1139,8 @@ fn run_read_validation(
                 .map_err(|e| e.to_string())?;
             points.push(WindowPoint {
                 chr_idx: chr_idx as u32,
-                start: start as u32,
-                end: end as u32,
+                start: start as u64,
+                end: end as u64,
                 value: depth as f32,
             });
             start += step;
@@ -1006,6 +1161,185 @@ fn run_read_validation(
         points,
         y_label: "Reads depth".into(),
     })
+}
+
+/// Detect candidate SDR interval(s) when a statistically specific peak rises clearly above
+/// genome-wide background. Returns an empty vector on flat/unspecific/noisy profiles so no
+/// misleading SDR file is emitted.
+pub fn detect_candidate_sdrs(
+    data: &ManhattanData,
+    window: usize,
+    source: &'static str,
+) -> Vec<CandidateSdr> {
+    if data.points.len() < 10 || data.chroms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sorted: Vec<f64> = data
+        .points
+        .iter()
+        .map(|p| (p.value as f64).max(0.0))
+        .filter(|v| v.is_finite())
+        .collect();
+    if sorted.len() < 10 {
+        return Vec::new();
+    }
+    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+
+    let n = sorted.len();
+    let global_max = *sorted.last().unwrap();
+    let min_abs = if source == "reads" { 0.05 } else { 10.0 };
+    if global_max < min_abs {
+        return Vec::new();
+    }
+
+    let median = sorted[n / 2];
+    let p95_idx = ((n - 1) * 95) / 100;
+    let p95 = sorted[p95_idx];
+
+    // Trimmed background mean & SD across the lower 95% of windows (robust to both sparse zeros
+    // and broad pericentromeric SDRs covering 1-4% of the genome).
+    let bg = &sorted[..=p95_idx];
+    let bg_n = bg.len() as f64;
+    let bg_mean = bg.iter().sum::<f64>() / bg_n;
+    let bg_var = bg
+        .iter()
+        .map(|&v| {
+            let d = v - bg_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / bg_n;
+    let bg_sd = bg_var.sqrt();
+    let baseline = bg_mean.max(median);
+
+    let peak_floor = (bg_mean + 10.0 * bg_sd)
+        .max(baseline * 5.0)
+        .max(p95 * 3.0)
+        .max(min_abs);
+    if global_max < peak_floor {
+        return Vec::new();
+    }
+
+    // Chromosomal specificity check: reject uniform genome-wide noise across >=3 chromosomes
+    let mut chr_max = vec![0.0f64; data.chroms.len()];
+    let mut chr_has_pts = vec![false; data.chroms.len()];
+    for pt in &data.points {
+        let ci = pt.chr_idx as usize;
+        if ci < chr_max.len() {
+            let v = (pt.value as f64).max(0.0);
+            if v > chr_max[ci] {
+                chr_max[ci] = v;
+            }
+            chr_has_pts[ci] = true;
+        }
+    }
+    let mut active_chr_maxes: Vec<f64> = chr_max
+        .iter()
+        .zip(chr_has_pts.iter())
+        .filter_map(|(&m, &has)| if has { Some(m) } else { None })
+        .collect();
+    if active_chr_maxes.len() >= 3 {
+        active_chr_maxes.sort_unstable_by(|a, b| a.total_cmp(b));
+        let med_chr_max = active_chr_maxes[active_chr_maxes.len() / 2];
+        if med_chr_max > 0.0 && global_max < 3.0 * med_chr_max {
+            return Vec::new();
+        }
+    }
+
+    let win_thresh = (bg_mean + 8.0 * bg_sd)
+        .max(baseline * 5.0)
+        .max(p95 * 3.0)
+        .max(global_max * 0.12)
+        .max(min_abs);
+    let interval_peak_min = (global_max * 0.20).max(peak_floor);
+    let merge_gap = (window as u64).saturating_mul(5);
+    let fold_denom = baseline.max(if source == "reads" { 0.005 } else { 0.5 });
+
+    let mut by_chr: Vec<Vec<&WindowPoint>> = vec![Vec::new(); data.chroms.len()];
+    for pt in &data.points {
+        if (pt.value as f64) >= win_thresh {
+            let ci = pt.chr_idx as usize;
+            if ci < by_chr.len() {
+                by_chr[ci].push(pt);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for (ci, mut pts) in by_chr.into_iter().enumerate() {
+        if pts.is_empty() {
+            continue;
+        }
+        pts.sort_unstable_by_key(|p| p.start);
+
+        let mut cur_start = pts[0].start;
+        let mut cur_end = pts[0].end;
+        let mut cur_peak = pts[0].value as f64;
+        let mut cur_cnt = 1usize;
+
+        let mut flush = |s: u64, e: u64, pk: f64, cnt: usize| {
+            if pk >= interval_peak_min {
+                candidates.push(CandidateSdr {
+                    chr: data.chroms[ci].0.clone(),
+                    start: s,
+                    end: e,
+                    length_bp: e.saturating_sub(s),
+                    peak_value: pk,
+                    fold_over_baseline: pk / fold_denom,
+                    n_windows: cnt,
+                    source,
+                });
+            }
+        };
+
+        for pt in pts.into_iter().skip(1) {
+            if pt.start <= cur_end.saturating_add(merge_gap) {
+                cur_end = cur_end.max(pt.end);
+                cur_peak = cur_peak.max(pt.value as f64);
+                cur_cnt += 1;
+            } else {
+                flush(cur_start, cur_end, cur_peak, cur_cnt);
+                cur_start = pt.start;
+                cur_end = pt.end;
+                cur_peak = pt.value as f64;
+                cur_cnt = 1;
+            }
+        }
+        flush(cur_start, cur_end, cur_peak, cur_cnt);
+    }
+
+    candidates.sort_unstable_by(|a, b| {
+        b.peak_value
+            .total_cmp(&a.peak_value)
+            .then_with(|| b.n_windows.cmp(&a.n_windows))
+    });
+    candidates
+}
+
+fn write_candidate_sdrs(path: &Path, sdrs: &[CandidateSdr]) -> Result<(), String> {
+    let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    writeln!(
+        w,
+        "chr\tstart\tend\tlength_bp\tpeak_value\tfold_over_baseline\tn_windows\tsource"
+    )
+    .map_err(|e| e.to_string())?;
+    for s in sdrs {
+        writeln!(
+            w,
+            "{}\t{}\t{}\t{}\t{:.6}\t{:.2}\t{}\t{}",
+            s.chr,
+            s.start,
+            s.end,
+            s.length_bp,
+            s.peak_value,
+            s.fold_over_baseline,
+            s.n_windows,
+            s.source
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())
 }
 
 pub fn run_map(cfg: &MapConfig, logger: &Logger) -> Result<MapResult, String> {
@@ -1084,8 +1418,8 @@ pub fn run_map(cfg: &MapConfig, logger: &Logger) -> Result<MapResult, String> {
                 .map_err(|e| e.to_string())?;
             kmer_points.push(WindowPoint {
                 chr_idx: chr_idx as u32,
-                start: start as u32,
-                end: end as u32,
+                start: start as u64,
+                end: end as u64,
                 value: hits as f32,
             });
         }
@@ -1201,6 +1535,46 @@ pub fn run_map(cfg: &MapConfig, logger: &Logger) -> Result<MapResult, String> {
         (None, None)
     };
 
+    // Auto-locate candidate SDR coordinates when a clear peak rises above background
+    let use_reads_for_sdr = reads_manhattan
+        .as_ref()
+        .map(|rm| rm.points.iter().any(|p| p.value > 0.0))
+        .unwrap_or(false);
+    let candidate_sdrs = if use_reads_for_sdr {
+        detect_candidate_sdrs(reads_manhattan.as_ref().unwrap(), cfg.window, "reads")
+    } else {
+        detect_candidate_sdrs(&kmer_manhattan, cfg.window, "kmer")
+    };
+
+    let sdr_tsv_path = if !candidate_sdrs.is_empty() {
+        let path = cfg.outdir.join(format!("{}.sdr.tsv", cfg.prefix));
+        write_candidate_sdrs(&path, &candidate_sdrs)?;
+        logger.output(&format!(
+            "Candidate SDR coordinates written to: {}",
+            path.display()
+        ));
+        for (idx, s) in candidate_sdrs.iter().take(5).enumerate() {
+            logger.info(&format!(
+                "Candidate SDR #{}: {}:{}-{} ({:.2} Mb, peak={:.3}, {:.1}x baseline, windows={}, source={})",
+                idx + 1,
+                s.chr,
+                fmt_commas(s.start),
+                fmt_commas(s.end),
+                s.length_bp as f64 / 1e6,
+                s.peak_value,
+                s.fold_over_baseline,
+                s.n_windows,
+                s.source
+            ));
+        }
+        Some(path)
+    } else {
+        logger.info(
+            "No specific candidate SDR peak passed background threshold; skipping .sdr.tsv",
+        );
+        None
+    };
+
     logger.info(&format!(
         "SEXmer map complete | elapsed={:.1} s",
         logger.elapsed_secs()
@@ -1211,6 +1585,8 @@ pub fn run_map(cfg: &MapConfig, logger: &Logger) -> Result<MapResult, String> {
         kmer_manhattan,
         reads_tsv_path,
         reads_manhattan,
+        sdr_tsv_path,
+        candidate_sdrs,
     })
 }
 
@@ -1360,5 +1736,147 @@ mod tests {
         assert_eq!(detect_read_preset(&[long_fa]).unwrap().0, MapPreset::Ont);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_giant_chrom_chunked_alignment_parity() {
+        let dir = std::env::temp_dir().join(format!("sexmer_chunk_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut rng = 0xfeed_face_cafe_beefu64;
+        let bases = *b"ACGT";
+        let mut chr1 = Vec::with_capacity(4000);
+        for _ in 0..4000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            chr1.push(bases[((rng >> 62) & 3) as usize]);
+        }
+
+        let genome = dir.join("giant.fa");
+        fs::write(&genome, format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap())).unwrap();
+
+        // Three 150 bp reads: chunk 1 interior, spanning chunk boundary (950..1100), and chunk 3 tail
+        let reads = dir.join("reads.fa");
+        fs::write(
+            &reads,
+            format!(
+                ">r1\n{}\n>r_boundary\n{}\n>r_tail\n{}\n",
+                std::str::from_utf8(&chr1[200..350]).unwrap(),
+                std::str::from_utf8(&chr1[950..1100]).unwrap(),
+                std::str::from_utf8(&chr1[3400..3550]).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let pool = build_thread_pool(2).unwrap();
+        let logger = Logger::new_stderr_only();
+        let chroms = vec![("chr1".to_string(), chr1.len())];
+
+        let tsv_whole = dir.join("whole.tsv");
+        run_read_validation_with_limits(
+            &genome,
+            &chroms,
+            &[reads.clone()],
+            MapPreset::Sr,
+            500,
+            250,
+            &tsv_whole,
+            &pool,
+            &logger,
+            10_000,
+            10_000,
+            200,
+        )
+        .unwrap();
+
+        // Force overlapping chunking (max=1500, chunk=1000, overlap=300) so r_boundary spans 1000!
+        let tsv_chunked = dir.join("chunked.tsv");
+        run_read_validation_with_limits(
+            &genome,
+            &chroms,
+            &[reads],
+            MapPreset::Sr,
+            500,
+            250,
+            &tsv_chunked,
+            &pool,
+            &logger,
+            1_500,
+            1_000,
+            300,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&tsv_whole).unwrap(),
+            fs::read_to_string(&tsv_chunked).unwrap(),
+            "chunked giant-chromosome read coverage must match unchunked exactly"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_candidate_sdrs_specific_vs_noisy() {
+        let chroms: Vec<(String, usize)> = (1..=6)
+            .map(|i| (format!("chr{}", i), 10_000_000))
+            .collect();
+
+        // Case 1: Clear SDR peak on chr2 (3-5 Mb) against flat baseline (~0.01)
+        let mut pts_clean = Vec::new();
+        for ci in 0..6u32 {
+            for w in 0..40u64 {
+                let s = w * 250_000;
+                let e = s + 1_000_000;
+                let val = if ci == 1 && (12..=18).contains(&w) {
+                    0.80
+                } else {
+                    0.01 + ((w % 3) as f32) * 0.005
+                };
+                pts_clean.push(WindowPoint {
+                    chr_idx: ci,
+                    start: s,
+                    end: e,
+                    value: val,
+                });
+            }
+        }
+        let man_clean = ManhattanData {
+            chroms: chroms.clone(),
+            points: pts_clean,
+            y_label: "Reads depth".into(),
+        };
+        let sdrs = detect_candidate_sdrs(&man_clean, 1_000_000, "reads");
+        assert_eq!(sdrs.len(), 1, "expected 1 specific SDR on chr2, got {:?}", sdrs);
+        assert_eq!(sdrs[0].chr, "chr2");
+        assert_eq!(sdrs[0].start, 3_000_000);
+        assert_eq!(sdrs[0].end, 5_500_000);
+
+        // Case 2: Dispersed / unspecific noise across all 6 chromosomes (no dominant SDR)
+        let mut pts_noisy = Vec::new();
+        for ci in 0..6u32 {
+            for w in 0..40u64 {
+                let s = w * 250_000;
+                let e = s + 1_000_000;
+                let val = if w == 10 { 25.0 + ci as f32 } else { 2.0 };
+                pts_noisy.push(WindowPoint {
+                    chr_idx: ci,
+                    start: s,
+                    end: e,
+                    value: val,
+                });
+            }
+        }
+        let man_noisy = ManhattanData {
+            chroms,
+            points: pts_noisy,
+            y_label: "Kmer hits".into(),
+        };
+        let noisy_sdrs = detect_candidate_sdrs(&man_noisy, 1_000_000, "kmer");
+        assert!(
+            noisy_sdrs.is_empty(),
+            "dispersed noise across all chromosomes should not emit an SDR, got {:?}",
+            noisy_sdrs
+        );
     }
 }

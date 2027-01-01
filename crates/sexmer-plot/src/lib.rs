@@ -145,6 +145,56 @@ fn svg_open(w_pt: f64, h_pt: f64) -> String {
     )
 }
 
+/// Compute a clean scatter axis upper bound from the 99.95th percentile of positive counts
+/// (with a floor of `min(max, 200)` so integer-count datasets never zoom into a coarse dot grid),
+/// capped at 500 for standard cohorts (while still expanding if median depth exceeds 200).
+/// Uses an O(1)-RAM 65,536-bin histogram + overflow vector so 10M+ k-mer cohorts allocate almost nothing.
+fn sexplot_axis_upper(counts: &[u32]) -> f64 {
+    let mut hist = vec![0u64; 65_536];
+    let mut overflow: Vec<u32> = Vec::new();
+    let mut total_pos = 0u64;
+    let mut max_pos = 0u32;
+    for &v in counts {
+        if v == 0 {
+            continue;
+        }
+        total_pos += 1;
+        if v > max_pos {
+            max_pos = v;
+        }
+        if (v as usize) < hist.len() {
+            hist[v as usize] += 1;
+        } else {
+            overflow.push(v);
+        }
+    }
+    if total_pos == 0 {
+        return 10.0;
+    }
+    if !overflow.is_empty() {
+        overflow.sort_unstable();
+    }
+    let nth = |target: u64| -> u32 {
+        let mut acc = 0u64;
+        for (val, &cnt) in hist.iter().enumerate() {
+            acc += cnt;
+            if acc > target {
+                return val as u32;
+            }
+        }
+        let rem = target.saturating_sub(acc) as usize;
+        overflow
+            .get(rem.min(overflow.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(65_535)
+    };
+    let p50 = nth(total_pos / 2);
+    let p9995 = nth(((total_pos - 1) * 9995) / 10_000);
+    let floor = (max_pos as f64).min(200.0);
+    let cap = 500.0_f64.max((p50 as f64) * 2.5);
+    nice_upper((p9995 as f64).max(floor).min(cap).max(1.0))
+}
+
 /// Render `<prefix>.sexplot.svg` (compact `98 × 48 mm`, square scatter + tight FSK/MSK barplot).
 pub fn render_sexplot_svg(data: &ScanPlotData, out_path: &Path) -> Result<(), String> {
     let w_pt = 98.0 * MM_TO_PT;
@@ -157,10 +207,10 @@ pub fn render_sexplot_svg(data: &ScanPlotData, out_path: &Path) -> Result<(), St
     let sx1 = sx0 + s_size;
     let sy1 = sy0 + s_size;
 
-    let max_m = data.male_counts.iter().copied().max().unwrap_or(10) as f64;
-    let max_f = data.female_counts.iter().copied().max().unwrap_or(10) as f64;
-    let xmax = nice_upper(max_m.max(1.0));
-    let ymax = nice_upper(max_f.max(1.0));
+    let axis_max =
+        sexplot_axis_upper(&data.male_counts).max(sexplot_axis_upper(&data.female_counts));
+    let xmax = axis_max;
+    let ymax = axis_max;
     let pad_x = 0.04 * xmax;
     let pad_y = 0.04 * ymax;
     let x_lo = -pad_x;
@@ -195,8 +245,13 @@ pub fn render_sexplot_svg(data: &ScanPlotData, out_path: &Path) -> Result<(), St
             if data.categories[i] != cat {
                 continue;
             }
-            let px = (data.male_counts[i] as f64 - x_lo) * inv_x;
-            let py = (y_hi - data.female_counts[i] as f64) * inv_y;
+            let mc = data.male_counts[i] as f64;
+            let fc = data.female_counts[i] as f64;
+            if mc > xmax || fc > ymax {
+                continue;
+            }
+            let px = (mc - x_lo) * inv_x;
+            let py = (y_hi - fc) * inv_y;
             let ix = (px.floor() as isize).clamp(0, (cw - 1) as isize) as usize;
             let iy = (py.floor() as isize).clamp(0, (ch - 1) as isize) as usize;
             let slot = &mut seen[iy * cw + ix];
@@ -1025,4 +1080,32 @@ pub fn render_manhattan_svg(data: &ManhattanData, out_path: &Path) -> Result<(),
 
     svg.push_str("</svg>\n");
     write_svg_file(out_path, &svg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sexplot_axis_upper_p99_and_cap() {
+        // Small cohort (max = 80): keeps tight 80 axis without stretching to 500
+        let v_small: Vec<u32> = (0..1000).map(|i| 10 + (i % 71)).collect();
+        assert_eq!(sexplot_axis_upper(&v_small), 80.0);
+
+        // Low-depth cohort with a single 990 outlier: stays cleanly at 200 instead of 1K or coarse 30 grid
+        let mut v: Vec<u32> = (0..10_000).map(|i| 10 + (i % 25)).collect();
+        v.push(990);
+        let u = sexplot_axis_upper(&v);
+        assert_eq!(u, 200.0, "expected 200, got {}", u);
+
+        // Repeat-heavy cohort with high tail (99.95% = 850, median = 50) -> capped at 500
+        let mut v2: Vec<u32> = vec![50; 800];
+        v2.extend(vec![850; 200]);
+        assert_eq!(sexplot_axis_upper(&v2), 500.0);
+
+        // Very deep cohort (median = 300, p99.95 = 650) -> cap expands above 500 so signal isn't lost
+        let mut v3: Vec<u32> = vec![300; 900];
+        v3.extend(vec![650; 100]);
+        assert!(sexplot_axis_upper(&v3) >= 650.0);
+    }
 }

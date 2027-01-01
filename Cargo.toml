@@ -11,6 +11,7 @@ version = "2.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Dede Kurniawan <dedekurniawan@genomics.cn>"]
+description = "Resource-efficient pure-Rust toolkit for sex-determining region (SDR) analysis using k-mers"
 repository = "https://github.com/dedee95/SEXmer"
 
 [workspace.dependencies]

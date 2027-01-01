@@ -1141,6 +1141,12 @@ pub fn run_scan(cfg: &ScanConfig, logger: &Logger) -> Result<ScanResult, String>
         logger.elapsed_secs()
     ));
 
+    if msk_count < 100 && fsk_count < 100 {
+        logger.warn(
+            "Very few sex-specific k-mers detected (<100 MSK and <100 FSK). For low-coverage (<3x/sample) WGS, consider lowering --min-prop or pooling same-sex FASTQs in 'SEXmer count'.",
+        );
+    }
+
     Ok(ScanResult {
         tsv_path,
         msk_fa_path,

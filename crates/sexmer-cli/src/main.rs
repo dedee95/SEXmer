@@ -63,7 +63,7 @@ Mandatory:
   -f, --female FILES       Female k-mer files (.skd; comma or @list)
 
 Optionals:
-  -p, --prefix STR         Prefix used on generated files                       [default: output]
+  -p, --prefix STR         Prefix used on generated files                       [default: SEXmer]
   -o, --outdir DIR         Output directory                                     [default: .]
   -t, --threads INT        CPU threads for analysis                             [default: 4]
   -c, --min-count INT      Minimum pooled k-mer count to retain                 [default: 10]
@@ -72,7 +72,7 @@ Optionals:
   --norm MODE              Bias normalization: sample, depth, or both           [default: sample]
   --min-prop FLOAT         Min fraction of same-sex samples containing k-mer    [default: 1.0]
   --max-cross FLOAT        Max fraction of opposite-sex samples allowed         [default: 0.0]
-  --neutral INT            Maximum neutral k-mers to retain (0 = keep all)      [default: 100000]
+  --neutral INT            Maximum neutral k-mers to retain (0 = keep all)      [default: 10000]
   --seed INT               Random seed for neutral k-mer sampling               [default: 42]
   -h, --help               Show this help message and exit
 
@@ -90,14 +90,14 @@ fn print_reads_help() {
         "\
 SEXmer reads - Extract reads containing sex-specific k-mers (MSK or FSK).
 
-Usage: SEXmer reads <markers.fa> -r <reads> -p <prefix> [OPTIONS]
+Usage: SEXmer reads <markers.fa> -r <reads> [OPTIONS]
 
 Mandatory:
   <markers.fa>             Sex-specific k-mer FASTA, e.g. MSK.fa (.gz accepted)
   -r, --reads FILES        Raw WGS short or long reads (r1,r2 or long.fq.gz)
-  -p, --prefix STR         Prefix used on generated files
 
 Optionals:
+  -p, --prefix STR         Prefix used on generated files                       [default: SEXmer]
   -n, --min-hits INT       Minimum exact k-mer hits per read                    [default: 1]
   -k, --kmer INT           K-mer size (auto-detected from markers if omitted)   [default: auto]
   -t, --threads INT        CPU threads for analysis                             [default: 4]
@@ -111,17 +111,17 @@ fn print_map_help() {
         "\
 SEXmer map - Map sex-specific k-mers or extracted sex-specific reads to a genome.
 
-Usage: SEXmer map <genome.fa> <markers.fa> -p <prefix> [OPTIONS]
+Usage: SEXmer map <genome.fa> <markers.fa> [OPTIONS]
 
 Mandatory:
   <genome.fa>              Reference genome FASTA (.gz is accepted)
   <markers.fa>             Sex-specific k-mer FASTA, e.g. MSK.fa (.gz accepted)
-  -p, --prefix STR         Prefix used on generated files
 
 Optionals:
+  -p, --prefix STR         Prefix used on generated files                       [default: SEXmer]
   -k, --kmer INT           K-mer size (auto-detected from markers if omitted)   [default: auto]
-  -w, --window INT         Sliding window size in bp                            [default: 10000]
-  -s, --step INT           Sliding step size in bp                              [default: 2500]
+  -w, --window INT         Sliding window size in bp (e.g. 1000000 for >3 Gb)   [default: 10000]
+  -s, --step INT           Sliding step size in bp (e.g. 250000 for >3 Gb)      [default: 2500]
   -r, --reads FILES        Optional extracted reads for depth validation        [default: none]
   -x, --preset STR         Read mapping preset: auto, sr, hifi, or ont          [default: auto]
   -t, --threads INT        CPU threads for analysis                             [default: 4]
@@ -148,7 +148,7 @@ SIC mode:
   -f, --female FILES       Known female k-mer files (required with --sic)
 
 Optionals:
-  -p, --prefix STR         Prefix used on generated files                       [default: sexmer]
+  -p, --prefix STR         Prefix used on generated files                       [default: SEXmer]
   -s, --sample STR         Sample names (comma-separated)                       [default: auto]
   -k, --kmer INT           K-mer size (auto-detected if omitted)                [default: auto]
   -t, --threads INT        CPU threads for analysis                             [default: 4]
@@ -288,7 +288,7 @@ fn cmd_scan(raw_args: &[String]) -> Result<(), String> {
 
     let mut male_spec = String::new();
     let mut female_spec = String::new();
-    let mut prefix = "output".to_string();
+    let mut prefix = "SEXmer".to_string();
     let mut outdir = PathBuf::from(".");
     let mut threads = 4usize;
     let mut min_count = 10u64;
@@ -297,7 +297,7 @@ fn cmd_scan(raw_args: &[String]) -> Result<(), String> {
     let mut norm = NormMode::Sample;
     let mut min_prop = 1.0f64;
     let mut max_cross = 0.0f64;
-    let mut neutral_max = 100_000usize;
+    let mut neutral_max = 10_000usize;
     let mut seed = 42u64;
 
     let mut i = 0;
@@ -398,7 +398,7 @@ fn cmd_reads(raw_args: &[String]) -> Result<(), String> {
 
     let mut pos = Vec::new();
     let mut reads_spec = String::new();
-    let mut prefix = String::new();
+    let mut prefix = "SEXmer".to_string();
     let mut min_hits = 1usize;
     let mut k: Option<usize> = None;
     let mut threads = 4usize;
@@ -434,7 +434,7 @@ fn cmd_reads(raw_args: &[String]) -> Result<(), String> {
         return Err("-r/--reads is required".to_string());
     }
     if prefix.is_empty() {
-        return Err("-p/--prefix is required".to_string());
+        prefix = "SEXmer".to_string();
     }
 
     let reads = parse_file_list(&reads_spec)?;
@@ -461,7 +461,7 @@ fn cmd_map(raw_args: &[String]) -> Result<(), String> {
     }
 
     let mut pos = Vec::new();
-    let mut prefix = String::new();
+    let mut prefix = "SEXmer".to_string();
     let mut k: Option<usize> = None;
     let mut window = 10_000usize;
     let mut step = 2_500usize;
@@ -503,7 +503,7 @@ fn cmd_map(raw_args: &[String]) -> Result<(), String> {
         return Err("Exactly two positional arguments are required: <genome.fa> <markers.fa>".to_string());
     }
     if prefix.is_empty() {
-        return Err("-p/--prefix is required".to_string());
+        prefix = "SEXmer".to_string();
     }
 
     let reads = if reads_spec.is_empty() {
@@ -557,7 +557,7 @@ fn cmd_assign(raw_args: &[String]) -> Result<(), String> {
     let mut female_spec = String::new();
     let mut type_str = String::new();
     let mut sic = false;
-    let mut prefix = "sexmer".to_string();
+    let mut prefix = "SEXmer".to_string();
     let mut k: Option<usize> = None;
     let mut threads = 4usize;
     let mut outdir = PathBuf::from(".");
