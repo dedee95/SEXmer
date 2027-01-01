@@ -66,39 +66,58 @@ else
     cargo build --release --bin SEXmer
 fi
 
-mkdir -p "$BIN_DIR"
-TARGET_BIN="${BIN_DIR}/SEXmer"
-TMP_BIN="${TARGET_BIN}.tmp.$$"
-cp "target/release/SEXmer" "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
-mv -f "$TMP_BIN" "$TARGET_BIN"
-
-# Also place a local backup binary right in the repository root so users can always run
-# ./SEXmer (or /full/path/to/SEXmer) even if PATH is not yet reloaded in the current shell.
+# Always install a local binary in the repository directory first (guaranteed writable).
 LOCAL_BIN="${SCRIPT_DIR}/SEXmer"
 LOCAL_TMP="${LOCAL_BIN}.tmp.$$"
 cp "target/release/SEXmer" "$LOCAL_TMP"
 chmod 0755 "$LOCAL_TMP"
 mv -f "$LOCAL_TMP" "$LOCAL_BIN"
 
-echo "[INFO] Installed SEXmer to: ${TARGET_BIN}" >&2
-echo "[INFO] Local backup binary: ${LOCAL_BIN}" >&2
+# Optionally install into BIN_DIR (~/.cargo/bin) when writable; fall back cleanly if not.
+TARGET_BIN="${BIN_DIR}/SEXmer"
+TMP_BIN="${TARGET_BIN}.tmp.$$"
+INSTALLED_GLOBAL=0
 
-if [[ ":$PATH:" != *":${BIN_DIR}:"* ]]; then
-    SHELL_RC="${HOME}/.bashrc"
-    [[ "${SHELL:-}" == *zsh ]] && SHELL_RC="${HOME}/.zshrc"
-    EXPORT_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
-    if [[ ! -f "$SHELL_RC" ]] || ! grep -Fq "$EXPORT_LINE" "$SHELL_RC"; then
-        printf '\n# SEXmer binary path\n%s\n' "$EXPORT_LINE" >> "$SHELL_RC"
-        echo "[INFO] Added ${BIN_DIR} to PATH in ${SHELL_RC}" >&2
+if mkdir -p "$BIN_DIR" 2>/dev/null \
+    && cp "target/release/SEXmer" "$TMP_BIN" 2>/dev/null \
+    && chmod 0755 "$TMP_BIN" 2>/dev/null \
+    && mv -f "$TMP_BIN" "$TARGET_BIN" 2>/dev/null; then
+    INSTALLED_GLOBAL=1
+else
+    rm -f "$TMP_BIN" 2>/dev/null || true
+fi
+
+if [[ "$INSTALLED_GLOBAL" -eq 1 ]]; then
+    echo "[INFO] Installed SEXmer to: ${TARGET_BIN}" >&2
+    echo "[INFO] Local backup binary: ${LOCAL_BIN}" >&2
+
+    if [[ ":$PATH:" != *":${BIN_DIR}:"* ]]; then
+        SHELL_RC="${HOME}/.bashrc"
+        [[ "${SHELL:-}" == *zsh ]] && SHELL_RC="${HOME}/.zshrc"
+        EXPORT_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
+        if ( [[ -f "$SHELL_RC" && -w "$SHELL_RC" ]] || [[ ! -e "$SHELL_RC" && -w "$HOME" ]] ); then
+            if [[ ! -f "$SHELL_RC" ]] || ! grep -Fq "$EXPORT_LINE" "$SHELL_RC"; then
+                printf '\n# SEXmer binary path\n%s\n' "$EXPORT_LINE" >> "$SHELL_RC"
+                echo "[INFO] Added ${BIN_DIR} to PATH in ${SHELL_RC}" >&2
+            fi
+            echo "[INFO] To use 'SEXmer' immediately in this shell, run:" >&2
+            echo "       source ${SHELL_RC}" >&2
+            echo "       (or run directly now: ${LOCAL_BIN} -h)" >&2
+        else
+            echo "[INFO] To use 'SEXmer' from anywhere, add it to PATH:" >&2
+            echo "       export PATH=\"${BIN_DIR}:\$PATH\"" >&2
+            echo "       (or run directly now: ${LOCAL_BIN} -h)" >&2
+        fi
     fi
-    echo "[INFO] To use 'SEXmer' immediately in this shell, run:" >&2
-    echo "       source ${SHELL_RC}" >&2
-    echo "       (or run directly now: ${LOCAL_BIN} -h)" >&2
+else
+    echo "[WARNING] No write permission for ${BIN_DIR}; installed locally instead." >&2
+    echo "[INFO] Local binary ready: ${LOCAL_BIN}" >&2
+    echo "[INFO] Run directly with: ${LOCAL_BIN} -h" >&2
+    echo "       Or add to PATH:  export PATH=\"${SCRIPT_DIR}:\$PATH\"" >&2
 fi
 
 if [[ "$CLEAN" -eq 1 ]]; then
     cargo clean
 fi
 
-"${TARGET_BIN}" -v
+"${LOCAL_BIN}" -v
